@@ -1,0 +1,598 @@
+import type { ShotEvent } from '../physics/types.js';
+
+type AudioContextCtor = typeof AudioContext;
+
+interface GlobalWithWebkitAudio {
+  AudioContext?: AudioContextCtor;
+  webkitAudioContext?: AudioContextCtor;
+}
+
+type ThrottleCategory = 'ball-ball' | 'rail';
+
+interface ToneOptions {
+  startTime: number;
+  type: OscillatorType;
+  startFreq: number;
+  endFreq?: number;
+  pitchDuration?: number;
+  peakGain: number;
+  attack: number;
+  decay: number;
+}
+
+interface NoiseBurstOptions {
+  startTime: number;
+  filterType: BiquadFilterType;
+  frequency: number;
+  q?: number;
+  peakGain: number;
+  attack: number;
+  decay: number;
+}
+
+const DEFAULT_VOLUME = 0.75;
+const NOISE_BUFFER_DURATION_SEC = 0.25;
+const MIN_GAIN = 0.0001;
+
+const THROTTLE_SPACING_SEC: Record<ThrottleCategory, number> = {
+  'ball-ball': 0.007,
+  rail: 0.012,
+};
+
+function clamp(value: number, min: number, max: number): number {
+  if (value < min) return min;
+  if (value > max) return max;
+  return value;
+}
+
+function sanitizeNonNegative(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return value;
+}
+
+function randomPitchFactor(spread: number): number {
+  return 1 + (Math.random() * 2 - 1) * spread;
+}
+
+function getAudioContextConstructor(): AudioContextCtor | null {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  const win = window as unknown as GlobalWithWebkitAudio;
+  return win.AudioContext ?? win.webkitAudioContext ?? null;
+}
+
+/**
+ * Zero-asset procedural Web Audio synthesizer for billiard acoustics.
+ * Safe in SSR / headless Node environments where `window` or `AudioContext` is absent.
+ */
+export class BilliardSoundEngine {
+  private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
+  private noiseBuffer: AudioBuffer | null = null;
+
+  private muted = false;
+  private volume = DEFAULT_VOLUME;
+
+  private lastTriggerTime: Record<ThrottleCategory, number> = {
+    'ball-ball': -Infinity,
+    rail: -Infinity,
+  };
+
+  /**
+   * Creates or resumes the underlying Web Audio context on a user gesture.
+   */
+  public unlock(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) {
+      return;
+    }
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {
+        // Ignore autoplay rejection until the next direct user interaction.
+      });
+    }
+  }
+
+  public setMuted(muted: boolean): void {
+    this.muted = muted;
+    this.syncMasterGain();
+  }
+
+  public isMuted(): boolean {
+    return this.muted;
+  }
+
+  public setVolume(volume: number): void {
+    if (!Number.isFinite(volume)) {
+      return;
+    }
+    this.volume = clamp(volume, 0, 1);
+    this.syncMasterGain();
+  }
+
+  public getVolume(): number {
+    return this.volume;
+  }
+
+  /**
+   * Triggers a velocity-scaled procedural sound for a physics `ShotEvent`.
+   */
+  public playShotEvent(event: ShotEvent): void {
+    if (this.muted || this.volume <= 0) {
+      return;
+    }
+
+    const ctx = this.ensureContext();
+    const dest = this.masterGain;
+    if (!ctx || !dest) {
+      return;
+    }
+
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {
+        // Ignore autoplay rejection; subsequent user gesture will unlock.
+      });
+    }
+
+    const now = ctx.currentTime;
+
+    switch (event.type) {
+      case 'cue-strike':
+        this.playCueStrike(ctx, dest, now, event.initialSpeed, event.miscue);
+        break;
+      case 'ball-ball':
+        if (this.shouldThrottle('ball-ball', now)) {
+          return;
+        }
+        this.playBallBall(ctx, dest, now, event.impactSpeed);
+        break;
+      case 'ball-cushion':
+        if (this.shouldThrottle('rail', now)) {
+          return;
+        }
+        this.playBallCushion(ctx, dest, now, event.impactSpeed, false);
+        break;
+      case 'ball-jaw':
+        if (this.shouldThrottle('rail', now)) {
+          return;
+        }
+        this.playBallCushion(ctx, dest, now, event.impactSpeed, true);
+        break;
+      case 'ball-pocket':
+        this.playBallPocket(ctx, dest, now, event.entrySpeed);
+        break;
+      default: {
+        const exhaustiveCheck: never = event;
+        void exhaustiveCheck;
+        break;
+      }
+    }
+  }
+
+  /**
+   * Disconnects audio nodes and closes the Web Audio context cleanly.
+   */
+  public destroy(): void {
+    const ctx = this.ctx;
+    const masterGain = this.masterGain;
+    const compressor = this.compressor;
+
+    this.ctx = null;
+    this.masterGain = null;
+    this.compressor = null;
+    this.noiseBuffer = null;
+    this.lastTriggerTime = {
+      'ball-ball': -Infinity,
+      rail: -Infinity,
+    };
+
+    try {
+      masterGain?.disconnect();
+    } catch {
+      // Ignore already-disconnected nodes.
+    }
+    try {
+      compressor?.disconnect();
+    } catch {
+      // Ignore already-disconnected nodes.
+    }
+
+    if (ctx && ctx.state !== 'closed') {
+      void ctx.close().catch(() => {
+        // Ignore close errors in restricted environments.
+      });
+    }
+  }
+
+  private ensureContext(): AudioContext | null {
+    if (this.ctx && this.ctx.state !== 'closed') {
+      return this.ctx;
+    }
+
+    const AudioCtx = getAudioContextConstructor();
+    if (!AudioCtx) {
+      return null;
+    }
+
+    try {
+      const ctx = new AudioCtx();
+      const masterGain = ctx.createGain();
+      const compressor = ctx.createDynamicsCompressor();
+
+      // Gentle master limiter so dense 15-ball break impacts remain punchy and clip-free.
+      compressor.threshold.value = -10;
+      compressor.knee.value = 6;
+      compressor.ratio.value = 6;
+      compressor.attack.value = 0.002;
+      compressor.release.value = 0.08;
+
+      masterGain.gain.value = this.muted ? 0 : this.volume;
+
+      masterGain.connect(compressor);
+      compressor.connect(ctx.destination);
+
+      this.ctx = ctx;
+      this.masterGain = masterGain;
+      this.compressor = compressor;
+      this.noiseBuffer = this.createWhiteNoiseBuffer(ctx);
+      this.lastTriggerTime = {
+        'ball-ball': -Infinity,
+        rail: -Infinity,
+      };
+
+      return ctx;
+    } catch {
+      this.ctx = null;
+      this.masterGain = null;
+      this.compressor = null;
+      this.noiseBuffer = null;
+      return null;
+    }
+  }
+
+  private createWhiteNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    const frameCount = Math.max(1, Math.floor(ctx.sampleRate * NOISE_BUFFER_DURATION_SEC));
+    const buffer = ctx.createBuffer(1, frameCount, ctx.sampleRate);
+    const channelData = buffer.getChannelData(0);
+    for (let i = 0; i < frameCount; i += 1) {
+      channelData[i] = Math.random() * 2 - 1;
+    }
+    return buffer;
+  }
+
+  private syncMasterGain(): void {
+    if (!this.ctx || !this.masterGain) {
+      return;
+    }
+    const target = this.muted ? 0 : this.volume;
+    if (this.ctx.state === 'running') {
+      const now = this.ctx.currentTime;
+      this.masterGain.gain.cancelScheduledValues(now);
+      this.masterGain.gain.setTargetAtTime(target, now, 0.008);
+    } else {
+      this.masterGain.gain.value = target;
+    }
+  }
+
+  private shouldThrottle(category: ThrottleCategory, now: number): boolean {
+    const minSpacing = THROTTLE_SPACING_SEC[category];
+    if (now - this.lastTriggerTime[category] < minSpacing) {
+      return true;
+    }
+    this.lastTriggerTime[category] = now;
+    return false;
+  }
+
+  private playCueStrike(
+    ctx: AudioContext,
+    dest: AudioNode,
+    now: number,
+    initialSpeed: number,
+    miscue: boolean,
+  ): void {
+    const intensity = clamp(sanitizeNonNegative(initialSpeed) / 9.5, 0.12, 1.0);
+    const jitter = randomPitchFactor(0.025);
+
+    if (miscue) {
+      const miscueLevel = clamp(0.28 + 0.72 * intensity, 0.28, 1.0);
+      // Sharp high-frequency chalk scrape/click (3.8 kHz bandpass noise, 35 ms)
+      this.scheduleNoiseBurst(ctx, dest, {
+        startTime: now,
+        filterType: 'bandpass',
+        frequency: 3800 * jitter,
+        q: 3.0,
+        peakGain: 0.56 * miscueLevel,
+        attack: 0.0012,
+        decay: 0.035,
+      });
+      // Glancing ferrule/tip metallic ping (1.9 kHz)
+      this.scheduleTone(ctx, dest, {
+        startTime: now,
+        type: 'triangle',
+        startFreq: 1900 * jitter,
+        endFreq: 1820 * jitter,
+        pitchDuration: 0.028,
+        peakGain: 0.28 * miscueLevel,
+        attack: 0.0008,
+        decay: 0.030,
+      });
+      return;
+    }
+
+    // Crisp chalked leather tip thump (280 Hz -> 95 Hz over 45 ms)
+    this.scheduleTone(ctx, dest, {
+      startTime: now,
+      type: 'sine',
+      startFreq: 280 * jitter,
+      endFreq: 95 * jitter,
+      pitchDuration: 0.045,
+      peakGain: 0.62 * intensity,
+      attack: 0.0015,
+      decay: 0.045,
+    });
+
+    // Subtle dry maple shaft transient (1.6 kHz bandpass noise, 14 ms)
+    this.scheduleNoiseBurst(ctx, dest, {
+      startTime: now,
+      filterType: 'bandpass',
+      frequency: 1600 * (0.94 + 0.12 * intensity) * jitter,
+      q: 2.2,
+      peakGain: 0.36 * Math.pow(intensity, 1.1),
+      attack: 0.001,
+      decay: 0.014,
+    });
+  }
+
+  private playBallBall(
+    ctx: AudioContext,
+    dest: AudioNode,
+    now: number,
+    impactSpeed: number,
+  ): void {
+    const intensity = clamp(sanitizeNonNegative(impactSpeed) / 7.5, 0.06, 1.0);
+    const pitchJitter = randomPitchFactor(0.03);
+
+    // Primary phenolic resin eigenmode (~2550 Hz, 14 ms decay)
+    this.scheduleTone(ctx, dest, {
+      startTime: now,
+      type: 'sine',
+      startFreq: 2550 * pitchJitter,
+      peakGain: 0.50 * Math.pow(intensity, 0.92),
+      attack: 0.0006,
+      decay: 0.014,
+    });
+
+    // Upper harmonic brightness (~4900 Hz, 9 ms decay), brighter on hard breaks
+    this.scheduleTone(ctx, dest, {
+      startTime: now,
+      type: 'triangle',
+      startFreq: 4900 * pitchJitter,
+      peakGain: 0.28 * Math.pow(intensity, 1.45),
+      attack: 0.0005,
+      decay: 0.009,
+    });
+
+    // Crisp 3.5 ms high-passed broadband impact click (3200 Hz)
+    this.scheduleNoiseBurst(ctx, dest, {
+      startTime: now,
+      filterType: 'highpass',
+      frequency: 3200,
+      q: 0.7,
+      peakGain: 0.52 * Math.pow(intensity, 1.35),
+      attack: 0.0004,
+      decay: 0.0035,
+    });
+  }
+
+  private playBallCushion(
+    ctx: AudioContext,
+    dest: AudioNode,
+    now: number,
+    impactSpeed: number,
+    isJaw: boolean,
+  ): void {
+    const intensity = clamp(sanitizeNonNegative(impactSpeed) / 7.0, 0.08, 1.0);
+    const jitter = randomPitchFactor(0.03);
+
+    // Warm damped rubber/steel-rail thump (165 Hz -> 68 Hz over 65 ms)
+    this.scheduleTone(ctx, dest, {
+      startTime: now,
+      type: 'sine',
+      startFreq: 165 * jitter,
+      endFreq: 68 * jitter,
+      pitchDuration: 0.065,
+      peakGain: 0.58 * intensity,
+      attack: 0.002,
+      decay: 0.065,
+    });
+
+    // Low-passed (420 Hz) short rail thud noise (40 ms)
+    this.scheduleNoiseBurst(ctx, dest, {
+      startTime: now,
+      filterType: 'lowpass',
+      frequency: 420 * (0.92 + 0.14 * intensity),
+      q: 0.9,
+      peakGain: 0.42 * intensity,
+      attack: 0.002,
+      decay: 0.040,
+    });
+
+    // Pocket-jaw woody/slate knuckle knock (680 Hz, 22 ms)
+    if (isJaw) {
+      this.scheduleTone(ctx, dest, {
+        startTime: now,
+        type: 'triangle',
+        startFreq: 680 * jitter,
+        endFreq: 540 * jitter,
+        pitchDuration: 0.022,
+        peakGain: 0.24 * Math.pow(intensity, 1.05),
+        attack: 0.001,
+        decay: 0.022,
+      });
+    }
+  }
+
+  private playBallPocket(
+    ctx: AudioContext,
+    dest: AudioNode,
+    now: number,
+    entrySpeed: number,
+  ): void {
+    const intensity = clamp(sanitizeNonNegative(entrySpeed) / 4.5, 0.3, 1.0);
+    const jitter = randomPitchFactor(0.035);
+
+    // Tap 0: Initial leather pocket lip tap (220 Hz + filtered noise)
+    this.scheduleTone(ctx, dest, {
+      startTime: now,
+      type: 'sine',
+      startFreq: 220 * jitter,
+      endFreq: 140 * jitter,
+      pitchDuration: 0.035,
+      peakGain: 0.36 * intensity,
+      attack: 0.0018,
+      decay: 0.038,
+    });
+    this.scheduleNoiseBurst(ctx, dest, {
+      startTime: now,
+      filterType: 'bandpass',
+      frequency: 760 * jitter,
+      q: 1.4,
+      peakGain: 0.28 * intensity,
+      attack: 0.0015,
+      decay: 0.026,
+    });
+
+    // Tap 1 (+55 ms): Primary pocket cup drop thud (105 Hz -> 65 Hz)
+    const tap1Time = now + 0.055;
+    this.scheduleTone(ctx, dest, {
+      startTime: tap1Time,
+      type: 'sine',
+      startFreq: 105 * jitter,
+      endFreq: 65 * jitter,
+      pitchDuration: 0.055,
+      peakGain: 0.40 * intensity,
+      attack: 0.003,
+      decay: 0.058,
+    });
+    this.scheduleNoiseBurst(ctx, dest, {
+      startTime: tap1Time,
+      filterType: 'lowpass',
+      frequency: 380,
+      q: 0.8,
+      peakGain: 0.16 * intensity,
+      attack: 0.0025,
+      decay: 0.028,
+    });
+
+    // Tap 2 (+115 ms): Softer settling rattle inside pocket cup
+    const tap2Time = now + 0.115;
+    const settleJitter = jitter * 0.96;
+    this.scheduleTone(ctx, dest, {
+      startTime: tap2Time,
+      type: 'sine',
+      startFreq: 105 * settleJitter,
+      endFreq: 65 * settleJitter,
+      pitchDuration: 0.060,
+      peakGain: 0.26 * intensity,
+      attack: 0.0035,
+      decay: 0.064,
+    });
+    this.scheduleNoiseBurst(ctx, dest, {
+      startTime: tap2Time,
+      filterType: 'lowpass',
+      frequency: 340,
+      q: 0.8,
+      peakGain: 0.11 * intensity,
+      attack: 0.003,
+      decay: 0.026,
+    });
+  }
+
+  private scheduleTone(ctx: AudioContext, dest: AudioNode, opts: ToneOptions): void {
+    if (opts.peakGain <= MIN_GAIN * 2) {
+      return;
+    }
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    const peakTime = opts.startTime + opts.attack;
+    const endTime = peakTime + opts.decay;
+    const stopTime = endTime + 0.004;
+
+    osc.type = opts.type;
+    osc.frequency.setValueAtTime(Math.max(1, opts.startFreq), opts.startTime);
+    if (opts.endFreq !== undefined && opts.endFreq !== opts.startFreq) {
+      const pitchDur = opts.pitchDuration ?? opts.decay;
+      osc.frequency.exponentialRampToValueAtTime(
+        Math.max(1, opts.endFreq),
+        opts.startTime + pitchDur,
+      );
+    }
+
+    gain.gain.setValueAtTime(MIN_GAIN, opts.startTime);
+    gain.gain.linearRampToValueAtTime(opts.peakGain, peakTime);
+    gain.gain.exponentialRampToValueAtTime(MIN_GAIN, endTime);
+
+    osc.connect(gain);
+    gain.connect(dest);
+
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
+
+    osc.start(opts.startTime);
+    osc.stop(stopTime);
+  }
+
+  private scheduleNoiseBurst(
+    ctx: AudioContext,
+    dest: AudioNode,
+    opts: NoiseBurstOptions,
+  ): void {
+    if (!this.noiseBuffer || opts.peakGain <= MIN_GAIN * 2) {
+      return;
+    }
+
+    const src = ctx.createBufferSource();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+
+    const peakTime = opts.startTime + opts.attack;
+    const endTime = peakTime + opts.decay;
+    const totalDuration = opts.attack + opts.decay + 0.004;
+
+    const maxOffset = Math.max(0, this.noiseBuffer.duration - totalDuration - 0.005);
+    const offset = maxOffset > 0 ? Math.random() * maxOffset : 0;
+    const playDuration = Math.min(this.noiseBuffer.duration - offset, totalDuration);
+
+    src.buffer = this.noiseBuffer;
+
+    filter.type = opts.filterType;
+    filter.frequency.setValueAtTime(Math.max(20, opts.frequency), opts.startTime);
+    if (opts.q !== undefined) {
+      filter.Q.setValueAtTime(opts.q, opts.startTime);
+    }
+
+    gain.gain.setValueAtTime(MIN_GAIN, opts.startTime);
+    gain.gain.linearRampToValueAtTime(opts.peakGain, peakTime);
+    gain.gain.exponentialRampToValueAtTime(MIN_GAIN, endTime);
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(dest);
+
+    src.onended = () => {
+      src.disconnect();
+      filter.disconnect();
+      gain.disconnect();
+    };
+
+    src.start(opts.startTime, offset, playDuration);
+  }
+}

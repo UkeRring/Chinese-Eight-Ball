@@ -3,13 +3,73 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>中式八球 - 高拟真台球引擎</title>
+    <title>Chinese Eight Ball — 中式八球 3D 物理引擎</title>
   </head>
   <body>
-    <div id="app">
-      <h1>中式八球物理引擎（Phase 1 已就绪）</h1>
-      <p>Phase 2 将在此挂载 2D 上帝视角球桌与物理调试沙盒。</p>
+    <div id="app-shell" class="app-shell">
+      <header class="app-header">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true">8</span>
+          <div class="brand-text">
+            <h1 class="brand-title">中式八球</h1>
+            <span class="brand-sub">3D 物理 · CBSA 规则</span>
+          </div>
+          <button
+            id="game-hub-btn"
+            type="button"
+            class="hub-trigger-btn"
+            title="切换玩法项目（中八 2D / 3D / 斯诺克）"
+          >
+            玩法大厅 · 中八 2D ▾
+          </button>
+        </div>
+
+        <nav class="mode-switcher" role="tablist" aria-label="游戏模式切换">
+          <button
+            id="mode-btn-match"
+            type="button"
+            class="mode-switch-btn is-active"
+            role="tab"
+            aria-selected="true"
+            data-mode="match"
+          >
+            中式八球对局
+          </button>
+          <button
+            id="mode-btn-lab"
+            type="button"
+            class="mode-switch-btn"
+            role="tab"
+            aria-selected="false"
+            data-mode="lab"
+          >
+            物理实验室
+          </button>
+        </nav>
+
+        <div id="match-top-bar" class="top-bar"></div>
+        <div id="lab-top-bar" class="top-bar" hidden></div>
+      </header>
+
+      <main class="app-main">
+        <section class="table-stage" id="table-stage">
+          <canvas id="table-canvas" class="table-canvas" aria-label="2D 中式八球球桌"></canvas>
+          <div id="stage-hints" class="stage-hints">
+            <span><strong>鼠标</strong> 瞄准</span>
+            <span><strong>Shift / 滚轮 / ←→</strong> 微调角度</span>
+            <span><strong>左键向后拉</strong> 蓄力出杆</span>
+            <span><strong>右键 / Esc</strong> 取消</span>
+            <span><strong>拖动白球</strong> 自由球摆位</span>
+            <span><strong>点击袋口</strong> 黑 8 指袋</span>
+            <span><strong>Space</strong> 出杆</span>
+          </div>
+        </section>
+
+        <aside id="match-sidebar" class="app-sidebar" aria-label="中式八球对局面板"></aside>
+        <aside id="lab-sidebar" class="app-sidebar" aria-label="物理实验室面板" hidden></aside>
+      </main>
     </div>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

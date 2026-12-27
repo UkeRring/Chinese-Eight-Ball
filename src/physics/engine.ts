@@ -165,6 +165,7 @@ export class BilliardPhysicsEngine {
   private pocketedBalls: Array<{ ballId: number; pocketId: PocketId; time: number }> = [];
   private shotMiscue = false;
   private hasActiveShot = false;
+  private eventListener: ((event: ShotEvent) => void) | null = null;
 
   constructor(
     table: TableConfig = CHINESE_8_BALL_TABLE,
@@ -173,6 +174,18 @@ export class BilliardPhysicsEngine {
     this.table = table;
     this.config = { ...DEFAULT_PHYSICS_CONFIG, ...config };
     this.geometry = buildTableGeometry(this.table);
+  }
+
+  /** Registers an optional real-time listener fired immediately on each physics collision/strike event. */
+  setEventListener(listener: ((event: ShotEvent) => void) | null): void {
+    this.eventListener = listener;
+  }
+
+  private emitShotEvent(event: ShotEvent): void {
+    this.activeShotEvents.push(event);
+    if (this.eventListener) {
+      this.eventListener(event);
+    }
   }
 
   getTime(): number {
@@ -266,7 +279,7 @@ export class BilliardPhysicsEngine {
     this.hasActiveShot = true;
     this.shotStartTime = this.elapsedTime;
     this.shotMiscue = outcome.miscue;
-    this.activeShotEvents.push({
+    this.emitShotEvent({
       type: 'cue-strike',
       time: this.elapsedTime,
       cueBallId: cueBall.id,
@@ -471,7 +484,7 @@ export class BilliardPhysicsEngine {
 
     if (this.hasActiveShot) {
       this.pocketedBalls.push({ ballId: ball.id, pocketId, time: this.elapsedTime });
-      this.activeShotEvents.push({
+      this.emitShotEvent({
         type: 'ball-pocket',
         time: this.elapsedTime,
         ballId: ball.id,
@@ -497,7 +510,7 @@ export class BilliardPhysicsEngine {
         this.firstBallHitId = ballA;
       }
     }
-    this.activeShotEvents.push({
+    this.emitShotEvent({
       type: 'ball-ball',
       time: this.elapsedTime,
       ballA,
@@ -520,7 +533,7 @@ export class BilliardPhysicsEngine {
     if (this.firstBallHitId !== null) {
       this.cushionHitAfterContactSet.add(ballId);
     }
-    this.activeShotEvents.push({
+    this.emitShotEvent({
       type: 'ball-cushion',
       time: this.elapsedTime,
       ballId,
@@ -543,7 +556,7 @@ export class BilliardPhysicsEngine {
     if (this.firstBallHitId !== null) {
       this.cushionHitAfterContactSet.add(ballId);
     }
-    this.activeShotEvents.push({
+    this.emitShotEvent({
       type: 'ball-jaw',
       time: this.elapsedTime,
       ballId,

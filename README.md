@@ -27,11 +27,40 @@ src/
 │   ├── motion.ts          # 台呢滑动/纯滚/自旋动力学与四元数积分
 │   ├── collision.ts       # Swept-Sphere CCD、3D 球球/碰库脉冲与连续落袋检测
 │   ├── cuePhysics.ts      # 贴库/障碍球三维干涉限制与击球冲量模型
+│   ├── trajectoryPreview.ts # 独立物理预演器（实时预测高低杆/左右塞弯曲长轨迹与目标球走线）
 │   └── engine.ts          # Headless 物理主引擎与 CBSA 标准摆球器
-└── rules/
-    └── types.ts           # 可插拔 RuleEngine 接口（供 Phase 3 中八规则 & 未来斯诺克使用）
+├── ai/
+│   └── billiardAI.ts      # 可调难度中式八球 AI（新手 / 进阶 / 职业大师，含走位评估与一库解球）
+├── platform/
+│   └── gameRegistry.ts    # 统一玩法大厅注册表与 GameRendererContract（3D/斯诺克扩展入口）
+├── renderer/
+│   ├── types.ts           # 2D 视口、轨迹残影与瞄准预览类型
+│   ├── ballRenderer.ts    # 四元数 3D 球体自转渲染（花色球冠、数字盘、6红点母球）
+│   └── tableRenderer.ts   # 中式八球蓝绿专业台呢、胡桃木库帮、铜袋角、物理长轨迹与球杆
+├── lab/
+│   └── scenarios.ts       # 6 个一键物理验证与自由练球预设场景
+├── ui/
+│   ├── tipSelector.ts     # 交互式白球打点器（自由拖动 0.85R 不呲杆 + 贴库动态红斜线禁区）
+│   ├── controlsPanel.ts   # 物理实验室场景切换、力度出杆、实时遥测 HUD 与参数调校
+│   ├── matchPanel.ts      # 中式八球单人人机/本地双人对局计分板、AI 难度、黑八指袋与余球总览
+│   ├── gameHubModal.ts    # 统一「玩法大厅」弹窗（中八 2D 可玩，中八 3D & 斯诺克独立子项目入口）
+│   └── inputController.ts # 桌面瞄准、微调、拉杆蓄力、自由球拖动与点击袋口指袋
+├── audio/
+│   └── soundEngine.ts     # 零外部资源的 Web Audio 物理合成台球音效（击球/碰球/碰库/袋角/落袋）
+├── rules/
+│   ├── types.ts           # 可插拔 RuleEngine 接口（中式八球 & 未来斯诺克）
+│   └── chinese8Ball.ts    # CBSA 标准中式八球完整规则状态机
+├── styles.css             # 深色球房工业仪器风界面样式
+└── main.ts                # 双模式（单人人机/本地双人 / 物理实验室）主控与 120Hz 物理主循环
+docs/
+└── ARCHITECTURE_3D_SNOOKER.md # 3D 渲染（Three.js）与斯诺克（Snooker）独立子项目接入架构指南
 tests/
-└── physics.test.ts        # 17 项物理学定律自动化验证套件
+├── physics.test.ts        # 18 项物理学定律与 WPA/CBSA 5.5 库弹力标定测试
+├── trajectory.test.ts     # 4 项高低杆/顺反塞物理长轨迹预测测试
+├── ai.test.ts             # 可调难度中式八球 AI 进攻/指袋/自由球/解球测试
+├── aimAndLab.test.ts      # 4 项瞄准射线、切角切线与沙盒摆球单元测试
+├── sound.test.ts          # Web Audio 音效引擎无头环境安全测试
+└── rules.test.ts          # 17 项 CBSA 中式八球规则状态机与端到端集成测试
 ```
 
 ## 本地开发与测试
@@ -40,14 +69,16 @@ tests/
 
 ```bash
 npm install
-npm test        # 运行 17 项物理定律单元测试
-npm run dev     # 启动本地 Vite 开发服务
+npm test        # 运行全部自动化单元测试
+npm run dev     # 启动本地 Vite 开发服务（默认 http://localhost:5173）
 npm run build   # TypeScript 严格检查 + 生产构建
 ```
 
 ## 开发进度
 
-- [x] **Phase 1**：项目初始化 + 3D 刚体物理内核 + 17 项物理定律单元测试
-- [ ] **Phase 2**：2D 上帝视角渲染（含球体四元数自转）、白球打点器（贴库动态禁区）与 5 场景物理调试沙盒
-- [ ] **Phase 3**：CBSA 中式八球完整规则状态机、规则单测、本地双人对局与 Web Audio 合成音效
-- [ ] **Phase 4**：简易 AI 对手、残局重打、3D 渲染与斯诺克扩展文档
+- [x] **Phase 1**：项目初始化 + 3D 刚体物理内核 + 物理定律单元测试（含 WPA/CBSA 4.5–5.5 库标定）
+- [x] **Phase 2**：2D 上帝视角渲染（含球体四元数自转）、自由打点器（贴库动态禁区）、6 场景物理调试沙盒与实时调参面板
+- [x] **Phase 3**：CBSA 中式八球完整规则状态机、17 项规则单测、本地双人对局（自由球/黑八指袋/开球决策）与 Web Audio 物理合成音效
+- [x] **Phase 4**：物理预测长轨迹（实时展示白球高低杆/加塞弯曲与目标球走线）、可调难度 AI 对手（新手/进阶/职业大师）、统一玩法大厅与 [3D/斯诺克独立子项目扩展架构](docs/ARCHITECTURE_3D_SNOOKER.md)
+- [ ] **独立子项目 A**：Three.js 3D 渲染模式（接入 `GameRendererContract`）
+- [ ] **独立子项目 B**：斯诺克（Snooker）22 球规则引擎（接入 `RuleEngine` + `SNOOKER_TABLE`）

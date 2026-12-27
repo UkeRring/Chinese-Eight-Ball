@@ -91,23 +91,28 @@ describe('Cue Strike Dynamics & Spin Calibration', () => {
     expect(leftEngBall.angularVelocity.z).toBeLessThan(-20);
   });
 
-  it('triggers miscue when intentionally striking past the safe tip radius without constraint clamping', () => {
+  it('allows extreme near-edge tip offsets up to 0.84R cleanly without miscue, and still supports strict miscue when beyond limit', () => {
     const engine = new BilliardPhysicsEngine(CHINESE_8_BALL_TABLE);
     const R = CHINESE_8_BALL_TABLE.ballRadius;
     engine.setBalls([createBall(0, 'cue', 0, 0, R)]);
 
-    const cleanOutcome = engine.strikeCueBall({
+    // Near-edge offset (0.80R) must play cleanly without miscue in default game-friendly config
+    const edgeOutcome = engine.strikeCueBall({
       aimAngle: 0,
       cueSpeed: 4.0,
-      tipOffset: { a: 0, b: 0 },
+      tipOffset: { a: 0.8, b: 0 },
     });
-    const cleanSpeed = lengthXY(cleanOutcome.initialVelocity);
+    expect(edgeOutcome.miscue).toBe(false);
+    expect(edgeOutcome.initialAngularVelocity.z).toBeGreaterThan(35);
 
+    const cleanSpeed = lengthXY(edgeOutcome.initialVelocity);
+
+    // Beyond maxSafeTipOffsetRatio (0.85R) with enforceConstraints: false triggers miscue
     engine.setBalls([createBall(0, 'cue', 0, 0, R)]);
     const miscueOutcome = engine.strikeCueBall({
       aimAngle: 0,
       cueSpeed: 4.0,
-      tipOffset: { a: 0.82, b: 0 },
+      tipOffset: { a: 0.94, b: 0 },
       enforceConstraints: false,
       allowMiscue: true,
       rng: () => 0.75,
@@ -490,6 +495,40 @@ describe('Cushion English & Rounded Pocket Jaw Collisions', () => {
     sideEngine.simulateUntilRest(10);
     expect(sideEngine.getBallById(2)!.pocketed).toBe(true);
     expect(sideEngine.getBallById(2)!.pocketId).toBe('top-mid');
+  });
+
+  it('matches WPA / CBSA short-cushion rebound benchmark (~4.5 lengths firm, ~5.5 lengths max stroke)', () => {
+    const R = CHINESE_8_BALL_TABLE.ballRadius;
+    const runShortCushionTest = (powerRatio: number) => {
+      const engine = new BilliardPhysicsEngine(CHINESE_8_BALL_TABLE);
+      engine.setBalls([createBall(0, 'cue', CHINESE_8_BALL_TABLE.headStringX, 0, R)]);
+      engine.strikeCueBall({
+        aimAngle: 0,
+        cueSpeed: powerRatio * DEFAULT_PHYSICS_CONFIG.maxCueSpeed,
+        tipOffset: { a: 0, b: 0 },
+      });
+      let totalDist = 0;
+      let prevX = CHINESE_8_BALL_TABLE.headStringX;
+      const log = engine.simulateUntilRest(30, (_t, balls) => {
+        totalDist += Math.abs(balls[0].position.x - prevX);
+        prevX = balls[0].position.x;
+      });
+      const cushionHits = log.events.filter((e) => e.type === 'ball-cushion').length;
+      return { cushionHits, tableLengths: totalDist / CHINESE_8_BALL_TABLE.length };
+    };
+
+    const firm = runShortCushionTest(0.75);
+    const maxStroke = runShortCushionTest(1.0);
+
+    // Firm center stroke: ~4–4.8 table lengths (WPA minimum 4–4.5 lengths)
+    expect(firm.tableLengths).toBeGreaterThanOrEqual(4.0);
+    expect(firm.tableLengths).toBeLessThanOrEqual(4.9);
+    expect(firm.cushionHits).toBeGreaterThanOrEqual(4);
+
+    // Max power stroke: ~5.0–5.8 table lengths (5–5.5 cushions on Chinese 8-Ball steel-rail table)
+    expect(maxStroke.tableLengths).toBeGreaterThanOrEqual(5.0);
+    expect(maxStroke.tableLengths).toBeLessThanOrEqual(5.8);
+    expect(maxStroke.cushionHits).toBe(5);
   });
 });
 

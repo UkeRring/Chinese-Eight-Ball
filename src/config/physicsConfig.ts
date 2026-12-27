@@ -62,15 +62,18 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
   gravity: 9.80665,
 
   slidingFriction: 0.2,
-  rollingResistance: 0.014,
+  // Calibrated to Strachan 6811 wool cloth + WPA/CBSA standard (0.005-0.015 range):
+  // yields ~4.5 table lengths on a 75% firm stroke and ~5.5 table lengths at 100% max stroke
+  rollingResistance: 0.012,
   spinFriction: 0.044,
 
   ballBallRestitution: 0.94,
   ballBallFriction: 0.045,
 
-  cushionRestitution: 0.8,
+  // Steel-backed Chinese 8-Ball rail COR (WPA/Dr. Dave 0.60-0.90; ~0.79 for crisp tournament rails)
+  cushionRestitution: 0.79,
   cushionFriction: 0.16,
-  cushionRollingSpinRetention: 0.65,
+  cushionRollingSpinRetention: 0.35,
 
   cueMass: 0.54,
   cueTipRestitution: 0.78,
@@ -78,8 +81,10 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
   cueTipRadius: 0.006,
   cueButtRadius: 0.0145,
   railClearanceCheckRange: 0.55,
-  maxCueSpeed: 10.5,
-  maxSafeTipOffsetRatio: 0.55,
+  // 8.5 m/s cue speed -> ~11.5 m/s (~25.7 mph) realistic peak pro break ball speed & ~5.5 table lengths
+  maxCueSpeed: 8.5,
+  // Ideal game-friendly tip zone: playable almost to the ball edge (0.85R) without frustrating miscues
+  maxSafeTipOffsetRatio: 0.85,
   maxNormalElevationDeg: 25,
   enableSquirt: true,
   squirtFactor: 0.032,
