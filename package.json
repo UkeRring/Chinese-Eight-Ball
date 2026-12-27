@@ -1,0 +1,20 @@
+{
+  "name": "chinese-8ball-billiards",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "High-fidelity 3D-physics Chinese 8-Ball billiards engine (2D top-down Phase 1-3, 3D & Snooker extensible)",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.8"
+  }
+}
