@@ -1,4 +1,4 @@
-import { quatRotateVec3, vec3, type Vec3 } from '../physics/math.js';
+import { clamp, quatRotateVec3, vec3, type Vec3 } from '../physics/math.js';
 import type { BallState } from '../physics/types.js';
 import { worldToScreen, type TableViewport } from './types.js';
 
@@ -40,10 +40,133 @@ const NUMBER_DISK_FACES: ReadonlyArray<{
   { normal: vec3(0, 0, -1), tx: vec3(-1, 0, 0), ty: vec3(0, 1, 0) },
 ];
 
-const CAP_HALF_ANGLE = (54 * Math.PI) / 180;
-const CAP_COS = Math.cos(CAP_HALF_ANGLE);
-const CAP_SIN = Math.sin(CAP_HALF_ANGLE);
-const CAP_SEGMENTS = 40;
+export const STRIPE_CAP_HALF_ANGLE = (54 * Math.PI) / 180;
+const CLIPPED_CAP_SEGMENTS = 28;
+const CAP_BOUNDARY_EPS = 1e-10;
+
+export type StripeCapGeometry =
+  | {
+      readonly kind: 'hidden';
+      readonly areaFraction: number;
+    }
+  | {
+      readonly kind: 'full';
+      /** Canvas rotation angle (rad) aligning local +u with projected pole P_xy */
+      readonly screenAngle: number;
+      /** Projected ellipse center along local +u (in unit-ball radii) */
+      readonly centerU: number;
+      /** Semi-axis along local u (in unit-ball radii) */
+      readonly radiusU: number;
+      /** Semi-axis along local v (in unit-ball radii) */
+      readonly radiusV: number;
+      /** Exact visible projected area as a fraction of the unit ball disk (area / pi) */
+      readonly areaFraction: number;
+    }
+  | {
+      readonly kind: 'clipped';
+      /** Canvas rotation angle (rad) aligning local +u with projected pole P_xy */
+      readonly screenAngle: number;
+      readonly cosPhi: number;
+      readonly sinPhi: number;
+      readonly capCos: number;
+      readonly capSin: number;
+      /** Front-hemisphere rim parameter half-range theta in [-theta0, +theta0] */
+      readonly theta0: number;
+      /** Silhouette intersection u-coordinate c / sinPhi (strictly in [capCos, 1)) */
+      readonly u0: number;
+      /** Silhouette intersection v-magnitude sqrt(1 - u0^2) */
+      readonly v0: number;
+      /** Outer silhouette circular arc half-span acos(u0) in (0, capHalfAngle] */
+      readonly psi0: number;
+      /** Exact visible projected area as a fraction of the unit ball disk (area / pi) */
+      readonly areaFraction: number;
+    };
+
+/**
+ * Singularity-free analytical orthographic projection of a spherical polar cap
+ * (half-angle `capHalfAngle` around unit vector `pole`) onto the visible front
+ * hemisphere (z >= 0) of a unit ball.
+ */
+export function computeStripeCapGeometry(
+  pole: Vec3,
+  capHalfAngle: number = STRIPE_CAP_HALF_ANGLE
+): StripeCapGeometry {
+  const len = Math.hypot(pole.x, pole.y, pole.z);
+  if (!Number.isFinite(len) || len <= 1e-12) {
+    return { kind: 'hidden', areaFraction: 0 };
+  }
+
+  const px = pole.x / len;
+  const py = pole.y / len;
+  const pz = clamp(pole.z / len, -1, 1);
+
+  const c = Math.cos(capHalfAngle);
+  const s = Math.sin(capHalfAngle);
+
+  // Case A: Entire polar cap lies strictly on the hidden back hemisphere (z <= 0)
+  if (pz <= -s + CAP_BOUNDARY_EPS) {
+    return { kind: 'hidden', areaFraction: 0 };
+  }
+
+  const lenXY = Math.hypot(px, py);
+  const screenAngle = lenXY > 1e-9 ? Math.atan2(-py, px) : 0;
+
+  // Case B: Entire polar cap rim lies on the front hemisphere -> pure ellipse
+  if (pz >= s - CAP_BOUNDARY_EPS) {
+    const radiusU = s * pz;
+    const radiusV = s;
+    return {
+      kind: 'full',
+      screenAngle,
+      centerU: c * lenXY,
+      radiusU,
+      radiusV,
+      areaFraction: radiusU * radiusV,
+    };
+  }
+
+  // Case C: Cap crosses the silhouette limb z = 0.
+  // Because |pz| < s, sinPhi = sqrt(1 - pz^2) > c > 0 -> zero singularities everywhere.
+  const cosPhi = pz;
+  const sinPhi = Math.sqrt(Math.max(0, 1 - cosPhi * cosPhi));
+  const cosTheta0 = clamp(-(c * cosPhi) / (s * sinPhi), -1, 1);
+  const theta0 = Math.acos(cosTheta0);
+  const u0 = clamp(c / sinPhi, 0, 1);
+  const v0 = Math.sqrt(Math.max(0, 1 - u0 * u0));
+  const psi0 = Math.acos(u0);
+
+  // Exact enclosed visible area in the unit disk via Green's theorem:
+  // A = psi0 - c * sinPhi * v0 + s^2 * cosPhi * theta0
+  const area = Math.max(0, psi0 - c * sinPhi * v0 + s * s * cosPhi * theta0);
+
+  return {
+    kind: 'clipped',
+    screenAngle,
+    cosPhi,
+    sinPhi,
+    capCos: c,
+    capSin: s,
+    theta0,
+    u0,
+    v0,
+    psi0,
+    areaFraction: area / Math.PI,
+  };
+}
+
+/**
+ * Evaluates a point `(u, v)` in the cap's rotated unit-disk local frame along the
+ * front-hemisphere rim curve for `theta in [-cap.theta0, +cap.theta0]`.
+ */
+export function sampleClippedCapRimPoint(
+  cap: Extract<StripeCapGeometry, { kind: 'clipped' }>,
+  theta: number
+): { u: number; v: number } {
+  return {
+    u: cap.capCos * cap.sinPhi - cap.capSin * cap.cosPhi * Math.cos(theta),
+    v: cap.capSin * Math.sin(theta),
+  };
+}
 
 function drawStripePolarCaps(
   ctx: CanvasRenderingContext2D,
@@ -53,48 +176,55 @@ function drawStripePolarCaps(
   rPx: number
 ): void {
   const pole = quatRotateVec3(ball.orientation, vec3(0, 1, 0));
-  const uAxis = quatRotateVec3(ball.orientation, vec3(1, 0, 0));
-  const vAxis = quatRotateVec3(ball.orientation, vec3(0, 0, 1));
-
   ctx.fillStyle = '#f5f1e6';
 
   for (const sign of [-1, 1] as const) {
-    // Skip polar cap only if it lies completely on the hidden back hemisphere
-    if (sign * pole.z < -CAP_SIN - 0.02) {
+    const cap = computeStripeCapGeometry({
+      x: sign * pole.x,
+      y: sign * pole.y,
+      z: sign * pole.z,
+    });
+
+    if (cap.kind === 'hidden') {
       continue;
     }
 
-    ctx.beginPath();
-    for (let i = 0; i <= CAP_SEGMENTS; i++) {
-      const theta = (i / CAP_SEGMENTS) * Math.PI * 2;
-      const cosT = Math.cos(theta);
-      const sinT = Math.sin(theta);
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(cap.screenAngle);
 
-      let px = sign * CAP_COS * pole.x + CAP_SIN * (cosT * uAxis.x + sinT * vAxis.x);
-      let py = sign * CAP_COS * pole.y + CAP_SIN * (cosT * uAxis.y + sinT * vAxis.y);
-      const pz = sign * CAP_COS * pole.z + CAP_SIN * (cosT * uAxis.z + sinT * vAxis.z);
-
-      // Project back-hemisphere rim points cleanly onto the outer silhouette so inside
-      // the ball circle clip there are never folds or gaps
-      if (pz < 0) {
-        const len = Math.hypot(px, py);
-        if (len > 1e-6) {
-          const scale = 1.05 / len;
-          px *= scale;
-          py *= scale;
+    if (cap.kind === 'full') {
+      ctx.beginPath();
+      ctx.ellipse(
+        cap.centerU * rPx,
+        0,
+        cap.radiusU * rPx,
+        cap.radiusV * rPx,
+        0,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+    } else {
+      // Trace front-hemisphere rim from -theta0 to +theta0, then close along the
+      // short outer silhouette arc from +psi0 counter-clockwise through 0 to -psi0.
+      ctx.beginPath();
+      for (let i = 0; i <= CLIPPED_CAP_SEGMENTS; i++) {
+        const theta =
+          -cap.theta0 + (i / CLIPPED_CAP_SEGMENTS) * (2 * cap.theta0);
+        const pt = sampleClippedCapRimPoint(cap, theta);
+        if (i === 0) {
+          ctx.moveTo(pt.u * rPx, pt.v * rPx);
+        } else {
+          ctx.lineTo(pt.u * rPx, pt.v * rPx);
         }
       }
-
-      const vx = sx + px * rPx;
-      const vy = sy - py * rPx;
-      if (i === 0) {
-        ctx.moveTo(vx, vy);
-      } else {
-        ctx.lineTo(vx, vy);
-      }
+      ctx.arc(0, 0, rPx * 1.01, cap.psi0, -cap.psi0, true);
+      ctx.closePath();
+      ctx.fill();
     }
-    ctx.closePath();
-    ctx.fill();
+
+    ctx.restore();
   }
 }
 
@@ -163,7 +293,9 @@ function drawNumberDisks(
     ctx.fillStyle = '#f8f5ec';
     ctx.fill();
 
-    if (p.z > 0.18 && rPx >= 7) {
+    const textAlpha = clamp((p.z - 0.14) / 0.14, 0, 1);
+    if (textAlpha > 0 && rPx >= 7) {
+      ctx.globalAlpha *= textAlpha;
       const fontSize = Math.max(6, Math.round(diskR * (label.length > 1 ? 1.16 : 1.32)));
       ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif`;
       ctx.textAlign = 'center';

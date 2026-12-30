@@ -5,11 +5,13 @@ import {
   BilliardPhysicsEngine,
   buildTableGeometry,
   computeContactSlipVelocity,
+  computeEffectiveAimAngle,
   createBall,
   createChinese8BallRack,
   degToRad,
   lengthVec3,
   lengthXY,
+  mapUiTipOffsetToPhysical,
   radToDeg,
 } from '../src/physics/index.js';
 
@@ -20,6 +22,7 @@ describe('Table Geometry & Multi-Game Presets', () => {
     expect(geom.jaws).toHaveLength(12);
     expect(geom.pockets).toHaveLength(6);
     expect(geom.railBoxes).toHaveLength(4);
+    expect(geom.cushionBoxes).toHaveLength(6);
 
     // Verify bottom-left corner clear throat between its two rounded jaw knuckles equals ~85mm
     const blJaws = geom.jaws.filter((j) => j.pocketId === 'bottom-left');
@@ -122,6 +125,45 @@ describe('Cue Strike Dynamics & Spin Calibration', () => {
     expect(lengthXY(miscueOutcome.initialVelocity)).toBeLessThan(cleanSpeed * 0.5);
   });
 
+  it('applies C1-smooth soft-knee physical mapping above 0.45R while keeping <= 0.45R exact', () => {
+    // Identity for r <= 0.45 (preserves textbook b = +0.40R natural roll & standard shots)
+    expect(mapUiTipOffsetToPhysical({ a: 0, b: 0.4 })).toEqual({ a: 0, b: 0.4 });
+    expect(mapUiTipOffsetToPhysical({ a: 0.45, b: 0 })).toEqual({ a: 0.45, b: 0 });
+
+    // Smooth compression above 0.45R: 0.60 -> ~0.567, 0.85 -> ~0.608
+    const p60 = mapUiTipOffsetToPhysical({ a: 0.6, b: 0 });
+    const p85 = mapUiTipOffsetToPhysical({ a: 0.85, b: 0 });
+    expect(p60.a).toBeCloseTo(0.56745, 4);
+    expect(p85.a).toBeCloseTo(0.60786, 4);
+
+    // Effective aim angle uses the mapped physical horizontal offset consistently
+    const effAngle = computeEffectiveAimAngle(0, { a: 0.85, b: 0 }, DEFAULT_PHYSICS_CONFIG);
+    expect(effAngle).toBeCloseTo(p85.a * DEFAULT_PHYSICS_CONFIG.squirtFactor, 6);
+
+    // At 0.85R, R*omega/v lands near realistic pro max (~1.52) without 57% speed collapse
+    const R = CHINESE_8_BALL_TABLE.ballRadius;
+    const engine = new BilliardPhysicsEngine(CHINESE_8_BALL_TABLE);
+    engine.setBalls([createBall(0, 'cue', 0, 0, R)]);
+    const centerOut = engine.strikeCueBall({
+      aimAngle: 0,
+      cueSpeed: 4.0,
+      tipOffset: { a: 0, b: 0 },
+    });
+    const centerSpeed = lengthXY(centerOut.initialVelocity);
+
+    engine.setBalls([createBall(0, 'cue', 0, 0, R)]);
+    const maxEdgeOut = engine.strikeCueBall({
+      aimAngle: 0,
+      cueSpeed: 4.0,
+      tipOffset: { a: 0.85, b: 0 },
+      allowMiscue: false,
+    });
+    const edgeSpeed = lengthXY(maxEdgeOut.initialVelocity);
+    const spinRatio = (R * Math.abs(maxEdgeOut.initialAngularVelocity.z)) / edgeSpeed;
+    expect(spinRatio).toBeCloseTo(1.52, 2);
+    expect(edgeSpeed / centerSpeed).toBeGreaterThan(0.55);
+  });
+
   it('produces natural swerve curve toward the side of English when cue is elevated', () => {
     const engine = new BilliardPhysicsEngine(CHINESE_8_BALL_TABLE, { enableSquirt: false });
     const R = CHINESE_8_BALL_TABLE.ballRadius;
@@ -137,10 +179,26 @@ describe('Cue Strike Dynamics & Spin Calibration', () => {
       allowMiscue: false,
     });
 
-    engine.simulateUntilRest(10);
-    const cue = engine.getCueBall()!;
-    // Should curve noticeably toward -Y (shooter's right)
-    expect(cue.position.y).toBeLessThan(-0.015);
+    // Verify open-cloth swerve as sliding transitions to pure rolling (before cushion rebounds)
+    let swerveY = 0;
+    let swerveVy = 0;
+    let hitCushionBeforeRoll = false;
+    for (let i = 0; i < 400 && !engine.isAtRest(); i++) {
+      engine.step(1 / 240);
+      const cue = engine.getCueBall()!;
+      const log = engine.getCurrentShotLog()!;
+      if (cue.motionMode === 'rolling') {
+        swerveY = cue.position.y;
+        swerveVy = cue.velocity.y;
+        hitCushionBeforeRoll = log.cushionHitBallIds.includes(0);
+        break;
+      }
+    }
+
+    // Should curve noticeably toward -Y (shooter's right) on open cloth
+    expect(hitCushionBeforeRoll).toBe(false);
+    expect(swerveY).toBeLessThan(-0.04);
+    expect(swerveVy).toBeLessThan(-0.15);
   });
 });
 
@@ -184,6 +242,32 @@ describe('Frozen-to-Rail & Obstructing Ball Cue Constraints (贴库球只能打�
     expect(constraint.wasClamped).toBe(false);
     expect(constraint.evaluateTipPoint(0, -0.45).playable).toBe(true);
     expect(constraint.minElevationDeg).toBeLessThan(1);
+  });
+
+  it('detects rubber cushion-nose interference on parallel-to-rail extreme English (a=+0.84R) while keeping center ball unobstructed', () => {
+    const engine = new BilliardPhysicsEngine(CHINESE_8_BALL_TABLE);
+    const R = CHINESE_8_BALL_TABLE.ballRadius;
+    const halfW = CHINESE_8_BALL_TABLE.width / 2;
+
+    // Cue ball frozen to bottom-right straight cushion, shooting strictly parallel (+X)
+    engine.setBalls([createBall(0, 'cue', 0.35, -halfW + R, R)]);
+
+    // Center ball (a = 0, b = 0) stays completely unobstructed along the rail
+    const centerConstraint = engine.evaluateCue(0, { a: 0, b: 0 });
+    expect(centerConstraint.wasClamped).toBe(false);
+    expect(centerConstraint.minElevationDeg).toBeCloseTo(0, 4);
+    expect(centerConstraint.evaluateTipPoint(0, 0).obstruction).toBe('none');
+
+    // Extreme Right English (a = +0.84R toward bottom rail) clips the 1.27R rubber cushion nose
+    const extremeEval = centerConstraint.evaluateTipPoint(0.84, 0);
+    expect(extremeEval.obstruction).toBe('rail');
+    expect(extremeEval.minElevationDeg).toBeGreaterThan(0);
+
+    // Tapered shaft grazing check (7.5mm from cushion nose, between 6.0mm tip and 9.18mm butt)
+    const grazingA = (R - 0.0075) / R;
+    const grazingEval = centerConstraint.evaluateTipPoint(grazingA, 0);
+    expect(grazingEval.obstruction).toBe('rail');
+    expect(grazingEval.minElevationDeg).toBeGreaterThan(0);
   });
 
   it('restricts low hits when another ball sits directly behind the cue ball along the cue line', () => {
@@ -458,6 +542,163 @@ describe('Cushion English & Rounded Pocket Jaw Collisions', () => {
     expect(check.reboundVx).toBeLessThan(neutral.reboundVx - 0.15);
   });
 
+  it('produces correct Running vs Check English rebound signs and ΔKE <= 0 across all 4 cushions', () => {
+    const R = CHINESE_8_BALL_TABLE.ballRadius;
+    const halfL = CHINESE_8_BALL_TABLE.length / 2;
+
+    // For each cushion: approach at an oblique angle where positive `alongAxis` is the
+    // running-rebound tangential direction, and `runningA` is the English sign that accelerates along it.
+    const cases: Array<{
+      name: string;
+      startX: number;
+      startY: number;
+      aimDeg: number;
+      runningA: number;
+      checkA: number;
+      tangentComponent: (v: { x: number; y: number }) => number;
+      normalOutwardComponent: (v: { x: number; y: number }) => number;
+    }> = [
+      {
+        name: 'top',
+        startX: -0.75,
+        startY: 0.2,
+        aimDeg: 55,
+        runningA: 0.45,
+        checkA: -0.45,
+        tangentComponent: (v) => v.x,
+        normalOutwardComponent: (v) => -v.y,
+      },
+      {
+        name: 'bottom',
+        startX: -0.75,
+        startY: -0.2,
+        aimDeg: -55,
+        runningA: -0.45,
+        checkA: 0.45,
+        tangentComponent: (v) => v.x,
+        normalOutwardComponent: (v) => v.y,
+      },
+      {
+        name: 'right',
+        startX: halfL - 0.45,
+        startY: -0.25,
+        aimDeg: 35,
+        runningA: -0.45,
+        checkA: 0.45,
+        tangentComponent: (v) => v.y,
+        normalOutwardComponent: (v) => -v.x,
+      },
+      {
+        name: 'left',
+        startX: -halfL + 0.45,
+        startY: -0.25,
+        aimDeg: 145,
+        runningA: 0.45,
+        checkA: -0.45,
+        tangentComponent: (v) => v.y,
+        normalOutwardComponent: (v) => v.x,
+      },
+    ];
+
+    const sampleRebound = (
+      c: (typeof cases)[number],
+      englishA: number
+    ): { vt: number; vnOut: number; maxDKE: number } => {
+      const engine = new BilliardPhysicsEngine(CHINESE_8_BALL_TABLE, { enableSquirt: false });
+      engine.setBalls([createBall(0, 'cue', c.startX, c.startY, R)]);
+      engine.strikeCueBall({
+        aimAngle: degToRad(c.aimDeg),
+        cueSpeed: 3.5,
+        tipOffset: { a: englishA, b: 0 },
+      });
+
+      let prevKE = engine.computeTotalKineticEnergy();
+      let maxDKE = -Infinity;
+      for (let i = 0; i < 300; i++) {
+        engine.step(1 / 240);
+        const currKE = engine.computeTotalKineticEnergy();
+        if (currKE - prevKE > maxDKE) {
+          maxDKE = currKE - prevKE;
+        }
+        prevKE = currKE;
+        const log = engine.getCurrentShotLog()!;
+        if (log.cushionHitBallIds.includes(0)) {
+          const cue = engine.getCueBall()!;
+          return {
+            vt: c.tangentComponent(cue.velocity),
+            vnOut: c.normalOutwardComponent(cue.velocity),
+            maxDKE,
+          };
+        }
+      }
+      throw new Error(`Ball never reached ${c.name} cushion`);
+    };
+
+    for (const c of cases) {
+      const running = sampleRebound(c, c.runningA);
+      const neutral = sampleRebound(c, 0);
+      const check = sampleRebound(c, c.checkA);
+
+      expect(running.vnOut).toBeGreaterThan(0.5);
+      expect(neutral.vnOut).toBeGreaterThan(0.5);
+      expect(check.vnOut).toBeGreaterThan(0.5);
+
+      expect(running.maxDKE).toBeLessThanOrEqual(1e-7);
+      expect(neutral.maxDKE).toBeLessThanOrEqual(1e-7);
+      expect(check.maxDKE).toBeLessThanOrEqual(1e-7);
+
+      expect(running.vt).toBeGreaterThan(neutral.vt + 0.15);
+      expect(check.vt).toBeLessThan(neutral.vt - 0.15);
+    }
+  });
+
+  it('prevents reverse backspin on pure-rolling head-on cushion rebound via 1.27R nose torque', () => {
+    const R = CHINESE_8_BALL_TABLE.ballRadius;
+    const halfL = CHINESE_8_BALL_TABLE.length / 2;
+    const engine = new BilliardPhysicsEngine(CHINESE_8_BALL_TABLE, { enableSquirt: false });
+
+    // Pure rolling ball heading straight into the right cushion (+X) at 2.0 m/s
+    const incomingSpeed = 2.0;
+    const cueInit = createBall(0, 'cue', halfL - 0.12, 0, R);
+    cueInit.velocity = { x: incomingSpeed, y: 0, z: 0 };
+    cueInit.angularVelocity = { x: 0, y: incomingSpeed / R, z: 0 };
+    engine.setBalls([cueInit]);
+
+    let immediateReboundVx = 0;
+    let immediateReboundOmegaY = 0;
+    let postRollSpeed = 0;
+    let hit = false;
+
+    let prevKE = engine.computeTotalKineticEnergy();
+    for (let i = 0; i < 400; i++) {
+      engine.step(1 / 480);
+      const currKE = engine.computeTotalKineticEnergy();
+      expect(currKE).toBeLessThanOrEqual(prevKE + 1e-7);
+      prevKE = currKE;
+
+      const cue = engine.getCueBall()!;
+      if (!hit && cue.velocity.x < 0) {
+        hit = true;
+        immediateReboundVx = cue.velocity.x;
+        immediateReboundOmegaY = cue.angularVelocity.y;
+      }
+      if (hit && cue.motionMode === 'rolling') {
+        postRollSpeed = Math.abs(cue.velocity.x);
+        break;
+      }
+    }
+
+    expect(hit).toBe(true);
+    expect(immediateReboundVx).toBeLessThan(-1.0);
+    // Rebounding toward -X: forward topspin has omega.y < 0 (NOT positive reverse backspin!)
+    expect(immediateReboundOmegaY).toBeLessThan(0);
+
+    // Healthy post-roll rebound ratio in realistic ~0.55–0.70 range
+    const postRollRatio = postRollSpeed / incomingSpeed;
+    expect(postRollRatio).toBeGreaterThanOrEqual(0.55);
+    expect(postRollRatio).toBeLessThanOrEqual(0.7);
+  });
+
   it('pockets balls cleanly into corner and side pockets and deflects jaw hits without tunneling', () => {
     const R = CHINESE_8_BALL_TABLE.ballRadius;
     const halfL = CHINESE_8_BALL_TABLE.length / 2;
@@ -518,12 +759,17 @@ describe('Cushion English & Rounded Pocket Jaw Collisions', () => {
     };
 
     const firm = runShortCushionTest(0.75);
+    const strong = runShortCushionTest(0.9);
     const maxStroke = runShortCushionTest(1.0);
 
-    // Firm center stroke: ~4–4.8 table lengths (WPA minimum 4–4.5 lengths)
+    // Firm center stroke: ~4–4.9 table lengths (WPA minimum 4–4.5 lengths)
     expect(firm.tableLengths).toBeGreaterThanOrEqual(4.0);
     expect(firm.tableLengths).toBeLessThanOrEqual(4.9);
     expect(firm.cushionHits).toBeGreaterThanOrEqual(4);
+
+    // Strong 90% stroke: ~4.6–5.6 table lengths
+    expect(strong.tableLengths).toBeGreaterThanOrEqual(4.6);
+    expect(strong.tableLengths).toBeLessThanOrEqual(5.6);
 
     // Max power stroke: ~5.0–5.8 table lengths (5–5.5 cushions on Chinese 8-Ball steel-rail table)
     expect(maxStroke.tableLengths).toBeGreaterThanOrEqual(5.0);
@@ -596,6 +842,56 @@ describe('15-Ball Full-Power Break Stress Test (防穿模与开球稳定性)', (
           active[i].position.y - active[j].position.y
         );
         expect(dist).toBeGreaterThanOrEqual(2 * R - 0.0006);
+      }
+    }
+  });
+
+  it('maintains monotonic energy dissipation, zero TOI saturation loss, and zero overlap across 8.5 m/s & 10 m/s 15-ball breaks', () => {
+    expect(DEFAULT_PHYSICS_CONFIG.maxToiIterationsPerSubstep).toBeGreaterThanOrEqual(64);
+    const R = CHINESE_8_BALL_TABLE.ballRadius;
+    const halfL = CHINESE_8_BALL_TABLE.length / 2;
+    const halfW = CHINESE_8_BALL_TABLE.width / 2;
+
+    for (const breakSpeed of [8.5, 10.0]) {
+      let seed = breakSpeed === 8.5 ? 101 : 202;
+      const rng = () => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed / 4294967296;
+      };
+
+      const rack = createChinese8BallRack(CHINESE_8_BALL_TABLE, { rng });
+      const engine = new BilliardPhysicsEngine(CHINESE_8_BALL_TABLE);
+      engine.setBalls(rack);
+      engine.strikeCueBall({
+        aimAngle: 0.003,
+        cueSpeed: breakSpeed,
+        tipOffset: { a: 0, b: 0.1 },
+      });
+
+      let prevEnergy = engine.computeTotalKineticEnergy();
+      expect(prevEnergy).toBeGreaterThan(0);
+
+      for (let step = 0; step < 3000 && !engine.isAtRest(); step++) {
+        engine.step(1 / 240);
+        const currEnergy = engine.computeTotalKineticEnergy();
+        expect(currEnergy).toBeLessThanOrEqual(prevEnergy + 1e-6);
+        prevEnergy = currEnergy;
+      }
+
+      const active = engine.getBalls().filter((b) => !b.pocketed);
+      for (const ball of active) {
+        expect(Math.abs(ball.position.x)).toBeLessThanOrEqual(halfL + 0.03);
+        expect(Math.abs(ball.position.y)).toBeLessThanOrEqual(halfW + 0.03);
+      }
+
+      for (let i = 0; i < active.length; i++) {
+        for (let j = i + 1; j < active.length; j++) {
+          const dist = Math.hypot(
+            active[i].position.x - active[j].position.x,
+            active[i].position.y - active[j].position.y
+          );
+          expect(dist).toBeGreaterThanOrEqual(2 * R - 0.0005);
+        }
       }
     }
   });

@@ -9,6 +9,22 @@ interface GlobalWithWebkitAudio {
 
 type ThrottleCategory = 'ball-ball' | 'rail';
 
+interface ThrottleTracker {
+  lastSimTime: number;
+  lastScheduleTime: number;
+  lastImpactSpeed: number;
+}
+
+interface ActiveVoiceEntry {
+  endTime: number;
+  impactSpeed: number;
+}
+
+interface QueuedSuspendedEvent {
+  event: ShotEvent;
+  queuedAtMs: number;
+}
+
 interface ToneOptions {
   startTime: number;
   type: OscillatorType;
@@ -34,10 +50,26 @@ const DEFAULT_VOLUME = 0.75;
 const NOISE_BUFFER_DURATION_SEC = 0.25;
 const MIN_GAIN = 0.0001;
 
-const THROTTLE_SPACING_SEC: Record<ThrottleCategory, number> = {
-  'ball-ball': 0.007,
-  rail: 0.012,
+const MAX_SUBFRAME_OFFSET_SEC = 0.035;
+const MAX_ANCHOR_AUDIO_GAP_SEC = 0.05;
+const MAX_ANCHOR_SIM_JUMP_SEC = 0.25;
+
+const THROTTLE_WINDOW_SIM_SEC: Record<ThrottleCategory, number> = {
+  'ball-ball': 0.004,
+  rail: 0.008,
 };
+const LOUD_BYPASS_RATIO = 1.35;
+const LOUD_BYPASS_FLOOR_SPEED = 0.05;
+
+const MAX_SOFT_ACTIVE_VOICES = 14;
+const MAX_HARD_ACTIVE_VOICES = 20;
+const VOICE_DURATION_SEC: Record<ThrottleCategory, number> = {
+  'ball-ball': 0.018,
+  rail: 0.070,
+};
+
+const MAX_SUSPENDED_EVENT_AGE_MS = 250;
+const MAX_SUSPENDED_QUEUE_LENGTH = 12;
 
 function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;
@@ -56,12 +88,34 @@ function randomPitchFactor(spread: number): number {
   return 1 + (Math.random() * 2 - 1) * spread;
 }
 
-function getAudioContextConstructor(): AudioContextCtor | null {
-  if (typeof window === 'undefined') {
-    return null;
+function getMonotonicMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
   }
-  const win = window as unknown as GlobalWithWebkitAudio;
-  return win.AudioContext ?? win.webkitAudioContext ?? null;
+  return Date.now();
+}
+
+function createInitialThrottleState(): Record<ThrottleCategory, ThrottleTracker> {
+  return {
+    'ball-ball': {
+      lastSimTime: -Infinity,
+      lastScheduleTime: -Infinity,
+      lastImpactSpeed: 0,
+    },
+    rail: {
+      lastSimTime: -Infinity,
+      lastScheduleTime: -Infinity,
+      lastImpactSpeed: 0,
+    },
+  };
+}
+
+function getAudioContextConstructor(): AudioContextCtor | null {
+  const scope =
+    typeof window !== 'undefined'
+      ? (window as unknown as GlobalWithWebkitAudio)
+      : (globalThis as unknown as GlobalWithWebkitAudio);
+  return scope.AudioContext ?? scope.webkitAudioContext ?? null;
 }
 
 /**
@@ -77,10 +131,12 @@ export class BilliardSoundEngine {
   private muted = false;
   private volume = DEFAULT_VOLUME;
 
-  private lastTriggerTime: Record<ThrottleCategory, number> = {
-    'ball-ball': -Infinity,
-    rail: -Infinity,
-  };
+  private frameAnchorAudioTime = -Infinity;
+  private frameAnchorSimTime = -Infinity;
+  private lastTriggerState: Record<ThrottleCategory, ThrottleTracker> =
+    createInitialThrottleState();
+  private activeVoiceEnds: ActiveVoiceEntry[] = [];
+  private pendingSuspendedEvents: QueuedSuspendedEvent[] = [];
 
   /**
    * Creates or resumes the underlying Web Audio context on a user gesture.
@@ -91,9 +147,7 @@ export class BilliardSoundEngine {
       return;
     }
     if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {
-        // Ignore autoplay rejection until the next direct user interaction.
-      });
+      this.resumeContext(ctx);
     }
   }
 
@@ -133,44 +187,12 @@ export class BilliardSoundEngine {
     }
 
     if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {
-        // Ignore autoplay rejection; subsequent user gesture will unlock.
-      });
+      this.enqueueSuspendedEvent(event);
+      this.resumeContext(ctx);
+      return;
     }
 
-    const now = ctx.currentTime;
-
-    switch (event.type) {
-      case 'cue-strike':
-        this.playCueStrike(ctx, dest, now, event.initialSpeed, event.miscue);
-        break;
-      case 'ball-ball':
-        if (this.shouldThrottle('ball-ball', now)) {
-          return;
-        }
-        this.playBallBall(ctx, dest, now, event.impactSpeed);
-        break;
-      case 'ball-cushion':
-        if (this.shouldThrottle('rail', now)) {
-          return;
-        }
-        this.playBallCushion(ctx, dest, now, event.impactSpeed, false);
-        break;
-      case 'ball-jaw':
-        if (this.shouldThrottle('rail', now)) {
-          return;
-        }
-        this.playBallCushion(ctx, dest, now, event.impactSpeed, true);
-        break;
-      case 'ball-pocket':
-        this.playBallPocket(ctx, dest, now, event.entrySpeed);
-        break;
-      default: {
-        const exhaustiveCheck: never = event;
-        void exhaustiveCheck;
-        break;
-      }
-    }
+    this.dispatchShotEvent(ctx, dest, event);
   }
 
   /**
@@ -185,10 +207,11 @@ export class BilliardSoundEngine {
     this.masterGain = null;
     this.compressor = null;
     this.noiseBuffer = null;
-    this.lastTriggerTime = {
-      'ball-ball': -Infinity,
-      rail: -Infinity,
-    };
+    this.frameAnchorAudioTime = -Infinity;
+    this.frameAnchorSimTime = -Infinity;
+    this.lastTriggerState = createInitialThrottleState();
+    this.activeVoiceEnds = [];
+    this.pendingSuspendedEvents = [];
 
     try {
       masterGain?.disconnect();
@@ -202,9 +225,16 @@ export class BilliardSoundEngine {
     }
 
     if (ctx && ctx.state !== 'closed') {
-      void ctx.close().catch(() => {
+      try {
+        const closePromise = ctx.close();
+        if (closePromise && typeof closePromise.catch === 'function') {
+          void closePromise.catch(() => {
+            // Ignore close errors in restricted environments.
+          });
+        }
+      } catch {
         // Ignore close errors in restricted environments.
-      });
+      }
     }
   }
 
@@ -239,10 +269,11 @@ export class BilliardSoundEngine {
       this.masterGain = masterGain;
       this.compressor = compressor;
       this.noiseBuffer = this.createWhiteNoiseBuffer(ctx);
-      this.lastTriggerTime = {
-        'ball-ball': -Infinity,
-        rail: -Infinity,
-      };
+      this.frameAnchorAudioTime = -Infinity;
+      this.frameAnchorSimTime = -Infinity;
+      this.lastTriggerState = createInitialThrottleState();
+      this.activeVoiceEnds = [];
+      this.pendingSuspendedEvents = [];
 
       return ctx;
     } catch {
@@ -278,13 +309,253 @@ export class BilliardSoundEngine {
     }
   }
 
-  private shouldThrottle(category: ThrottleCategory, now: number): boolean {
-    const minSpacing = THROTTLE_SPACING_SEC[category];
-    if (now - this.lastTriggerTime[category] < minSpacing) {
+  private resumeContext(ctx: AudioContext): void {
+    try {
+      const promise = ctx.resume();
+      if (promise && typeof promise.then === 'function') {
+        void promise
+          .then(() => {
+            this.flushSuspendedEvents(ctx);
+          })
+          .catch(() => {
+            // Ignore autoplay rejection; prune stale queued events so they never fire late.
+            this.pruneStaleSuspendedEvents();
+          });
+      } else {
+        this.flushSuspendedEvents(ctx);
+      }
+    } catch {
+      this.pruneStaleSuspendedEvents();
+    }
+  }
+
+  private enqueueSuspendedEvent(event: ShotEvent): void {
+    const nowMs = getMonotonicMs();
+    this.pruneStaleSuspendedEvents(nowMs);
+
+    if (this.pendingSuspendedEvents.length >= MAX_SUSPENDED_QUEUE_LENGTH) {
+      const isHighPriority = event.type === 'cue-strike' || event.type === 'ball-pocket';
+      if (!isHighPriority) {
+        return;
+      }
+      // Evict oldest non-strike event to preserve the first-shot cue-strike / pocket sound
+      const dropIdx = this.pendingSuspendedEvents.findIndex(
+        (item) => item.event.type !== 'cue-strike'
+      );
+      if (dropIdx >= 0) {
+        this.pendingSuspendedEvents.splice(dropIdx, 1);
+      } else {
+        this.pendingSuspendedEvents.shift();
+      }
+    }
+
+    this.pendingSuspendedEvents.push({ event, queuedAtMs: nowMs });
+  }
+
+  private pruneStaleSuspendedEvents(nowMs: number = getMonotonicMs()): void {
+    if (this.pendingSuspendedEvents.length === 0) {
+      return;
+    }
+    this.pendingSuspendedEvents = this.pendingSuspendedEvents.filter(
+      (item) => nowMs - item.queuedAtMs <= MAX_SUSPENDED_EVENT_AGE_MS
+    );
+  }
+
+  private flushSuspendedEvents(ctx: AudioContext): void {
+    if (
+      this.ctx !== ctx ||
+      this.masterGain === null ||
+      ctx.state !== 'running' ||
+      this.pendingSuspendedEvents.length === 0
+    ) {
+      return;
+    }
+
+    const queued = this.pendingSuspendedEvents;
+    this.pendingSuspendedEvents = [];
+
+    if (this.muted || this.volume <= 0) {
+      return;
+    }
+
+    const nowMs = getMonotonicMs();
+    for (let i = 0; i < queued.length; i += 1) {
+      const item = queued[i];
+      if (nowMs - item.queuedAtMs > MAX_SUSPENDED_EVENT_AGE_MS) {
+        continue;
+      }
+      this.dispatchShotEvent(ctx, this.masterGain, item.event);
+    }
+  }
+
+  private computeScheduledTime(
+    now: number,
+    simTime: number,
+    forceReanchor: boolean
+  ): number {
+    const audioGap = now - this.frameAnchorAudioTime;
+    const simDelta = simTime - this.frameAnchorSimTime;
+
+    if (
+      forceReanchor ||
+      !Number.isFinite(this.frameAnchorAudioTime) ||
+      !Number.isFinite(this.frameAnchorSimTime) ||
+      simDelta < -1e-9 ||
+      audioGap > MAX_ANCHOR_AUDIO_GAP_SEC ||
+      simDelta > MAX_ANCHOR_SIM_JUMP_SEC
+    ) {
+      this.frameAnchorAudioTime = now;
+      this.frameAnchorSimTime = simTime;
+      return now;
+    }
+
+    const projectedOffset = simDelta - Math.max(0, audioGap);
+    if (projectedOffset < 0) {
+      this.frameAnchorAudioTime = now;
+      this.frameAnchorSimTime = simTime;
+      return now;
+    }
+
+    return now + clamp(projectedOffset, 0, MAX_SUBFRAME_OFFSET_SEC);
+  }
+
+  private shouldThrottle(
+    category: ThrottleCategory,
+    simTime: number,
+    scheduleTime: number,
+    impactSpeed: number
+  ): boolean {
+    const tracker = this.lastTriggerState[category];
+    const speed = sanitizeNonNegative(impactSpeed);
+    const minSpacing = THROTTLE_WINDOW_SIM_SEC[category];
+    const dtSim = simTime - tracker.lastSimTime;
+    const dtSchedule = scheduleTime - tracker.lastScheduleTime;
+
+    // Fresh timeline (first event or simulation clock reset)
+    if (!Number.isFinite(tracker.lastSimTime) || dtSim < -1e-9) {
+      tracker.lastSimTime = simTime;
+      tracker.lastScheduleTime = scheduleTime;
+      tracker.lastImpactSpeed = speed;
+      return false;
+    }
+
+    const elapsed = Math.max(dtSim, dtSchedule);
+    if (elapsed < minSpacing) {
+      // Energy-aware bypass: a significantly louder impact never gets silenced by a soft graze
+      const bypassThreshold =
+        Math.max(tracker.lastImpactSpeed, LOUD_BYPASS_FLOOR_SPEED) * LOUD_BYPASS_RATIO;
+      if (speed <= bypassThreshold) {
+        return true;
+      }
+    }
+
+    tracker.lastSimTime = simTime;
+    tracker.lastScheduleTime = scheduleTime;
+    tracker.lastImpactSpeed = speed;
+    return false;
+  }
+
+  private tryAllocateCollisionVoice(
+    category: ThrottleCategory,
+    now: number,
+    scheduleTime: number,
+    impactSpeed: number
+  ): boolean {
+    const pruneCutoff = Math.max(now, scheduleTime);
+    if (this.activeVoiceEnds.length > 0) {
+      let writeIdx = 0;
+      for (let i = 0; i < this.activeVoiceEnds.length; i += 1) {
+        if (this.activeVoiceEnds[i].endTime > pruneCutoff) {
+          this.activeVoiceEnds[writeIdx++] = this.activeVoiceEnds[i];
+        }
+      }
+      this.activeVoiceEnds.length = writeIdx;
+    }
+
+    const speed = sanitizeNonNegative(impactSpeed);
+    const endTime = scheduleTime + VOICE_DURATION_SEC[category];
+
+    if (this.activeVoiceEnds.length >= MAX_HARD_ACTIVE_VOICES) {
+      return false;
+    }
+
+    if (this.activeVoiceEnds.length >= MAX_SOFT_ACTIVE_VOICES) {
+      let minIdx = 0;
+      for (let i = 1; i < this.activeVoiceEnds.length; i += 1) {
+        if (this.activeVoiceEnds[i].impactSpeed < this.activeVoiceEnds[minIdx].impactSpeed) {
+          minIdx = i;
+        }
+      }
+      if (speed <= this.activeVoiceEnds[minIdx].impactSpeed * LOUD_BYPASS_RATIO) {
+        return false;
+      }
+      this.activeVoiceEnds[minIdx] = { endTime, impactSpeed: speed };
       return true;
     }
-    this.lastTriggerTime[category] = now;
-    return false;
+
+    this.activeVoiceEnds.push({ endTime, impactSpeed: speed });
+    return true;
+  }
+
+  private dispatchShotEvent(
+    ctx: AudioContext,
+    dest: AudioNode,
+    event: ShotEvent
+  ): void {
+    const now = ctx.currentTime;
+    const simTime = sanitizeNonNegative(event.time);
+
+    switch (event.type) {
+      case 'cue-strike': {
+        const startTime = this.computeScheduledTime(now, simTime, true);
+        this.lastTriggerState = createInitialThrottleState();
+        this.playCueStrike(ctx, dest, startTime, event.initialSpeed, event.miscue);
+        break;
+      }
+      case 'ball-ball': {
+        const startTime = this.computeScheduledTime(now, simTime, false);
+        if (this.shouldThrottle('ball-ball', simTime, startTime, event.impactSpeed)) {
+          return;
+        }
+        if (!this.tryAllocateCollisionVoice('ball-ball', now, startTime, event.impactSpeed)) {
+          return;
+        }
+        this.playBallBall(ctx, dest, startTime, event.impactSpeed);
+        break;
+      }
+      case 'ball-cushion': {
+        const startTime = this.computeScheduledTime(now, simTime, false);
+        if (this.shouldThrottle('rail', simTime, startTime, event.impactSpeed)) {
+          return;
+        }
+        if (!this.tryAllocateCollisionVoice('rail', now, startTime, event.impactSpeed)) {
+          return;
+        }
+        this.playBallCushion(ctx, dest, startTime, event.impactSpeed, false);
+        break;
+      }
+      case 'ball-jaw': {
+        const startTime = this.computeScheduledTime(now, simTime, false);
+        if (this.shouldThrottle('rail', simTime, startTime, event.impactSpeed)) {
+          return;
+        }
+        if (!this.tryAllocateCollisionVoice('rail', now, startTime, event.impactSpeed)) {
+          return;
+        }
+        this.playBallCushion(ctx, dest, startTime, event.impactSpeed, true);
+        break;
+      }
+      case 'ball-pocket': {
+        const startTime = this.computeScheduledTime(now, simTime, false);
+        this.playBallPocket(ctx, dest, startTime, event.entrySpeed);
+        break;
+      }
+      default: {
+        const exhaustiveCheck: never = event;
+        void exhaustiveCheck;
+        break;
+      }
+    }
   }
 
   private playCueStrike(

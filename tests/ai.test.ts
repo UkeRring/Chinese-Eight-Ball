@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AI_DIFFICULTY_PROFILES,
   computeAIShot,
+  computeAIShotAsync,
   decideBreakEightForAI,
   decideBreakFoulForAI,
   type AIDecision,
@@ -242,8 +243,8 @@ describe('Chinese 8-Ball AI Opponent (billiardAI)', () => {
       const dirX = Math.SQRT1_2;
       const dirY = Math.SQRT1_2;
       const targetPos = {
-        x: pocket.mouthCenter.x - 0.16 * dirX,
-        y: pocket.mouthCenter.y - 0.16 * dirY,
+        x: pocket.mouthCenter.x - 0.07 * dirX,
+        y: pocket.mouthCenter.y - 0.07 * dirY,
       };
       const cuePos = {
         x: targetPos.x - 0.55 * dirX,
@@ -805,6 +806,141 @@ describe('Chinese 8-Ball AI Opponent (billiardAI)', () => {
       expect(proDecision.powerNormalized).toBeLessThanOrEqual(1.0);
       // Should be super snappy even on a crowded 16-ball table
       expect(elapsedMs).toBeLessThan(600);
+    });
+
+    it('medium AI avoids spurious post-noise fouls across multiple scattered open-shot seeds', async () => {
+      // Create varied scattered-table layouts with nearby opponent balls and 8-ball hazards
+      // where naive post-verification +-0.65 deg jitter would frequently cause wrong-first-ball,
+      // scratch, no-hit, or early-8 fouls.
+      const layouts: Array<{
+        balls: BallState[];
+        state: MatchStateSummary;
+      }> = [
+        // Layout 1: medium-distance cut with 8-ball near cue line and opponent ball nearby
+        {
+          balls: [
+            createBall(0, 'cue', -0.45, -0.05, R),
+            createBall(2, 'solid', 0.55, 0.22, R),
+            createBall(8, 'eight', 0.42, 0.36, R),
+            createBall(10, 'stripe', 0.48, 0.08, R),
+            createBall(11, 'stripe', -0.75, 0.32, R),
+          ],
+          state: makePlayingState({
+            tableOpen: false,
+            playerGroups: { 1: 'solid', 2: 'stripe' },
+            remainingByGroup: { solid: [2], stripe: [10, 11], eightOnTable: true },
+          }),
+        },
+        // Layout 2: open-table scattered layout with multiple solids, stripes, and 8-ball
+        {
+          balls: [
+            createBall(0, 'cue', -0.3, 0.12, R),
+            createBall(1, 'solid', 0.4, 0.28, R),
+            createBall(4, 'solid', 0.65, -0.22, R),
+            createBall(9, 'stripe', 0.25, -0.3, R),
+            createBall(12, 'stripe', 0.8, 0.15, R),
+            createBall(8, 'eight', 0.15, 0.02, R),
+          ],
+          state: makePlayingState({
+            tableOpen: true,
+            remainingByGroup: { solid: [1, 4], stripe: [9, 12], eightOnTable: true },
+          }),
+        },
+        // Layout 3: straight-ish pocket hanger where slight angle/speed jitter risks scratching
+        {
+          balls: [
+            createBall(0, 'cue', 0.3, 0.15, R),
+            createBall(3, 'solid', 0.88, 0.42, R),
+            createBall(8, 'eight', -0.5, -0.25, R),
+            createBall(13, 'stripe', -0.3, 0.35, R),
+          ],
+          state: makePlayingState({
+            tableOpen: false,
+            playerGroups: { 1: 'solid', 2: 'stripe' },
+            remainingByGroup: { solid: [3], stripe: [13], eightOnTable: true },
+          }),
+        },
+      ];
+
+      // Also include 3 real post-break scattered 16-ball tables
+      for (const rackSeed of [31, 52, 84]) {
+        const breakRules = new Chinese8BallRules(TABLE);
+        const { balls: rack, state: bState } = breakRules.resetMatch(1, makeSeededRng(rackSeed));
+        const breakDec = computeAIShot(
+          rack,
+          bState,
+          TABLE,
+          GEOMETRY,
+          CONFIG,
+          'pro',
+          makeSeededRng(rackSeed + 100)
+        );
+        const { log: bLog, ballsAfter } = executeDecisionInRealEngine(rack, breakDec);
+        const afterBreakState = breakRules.evaluateShot(bLog, ballsAfter);
+        const cue = ballsAfter.find((b) => b.id === 0);
+        if (afterBreakState.phase === 'playing' && cue && !cue.pocketed && afterBreakState.ballInHand === 'none') {
+          layouts.push({
+            balls: ballsAfter.map(cloneBallState),
+            state: afterBreakState,
+          });
+        }
+      }
+
+      expect(layouts.length).toBeGreaterThanOrEqual(4);
+
+      const seeds = [1001, 2002, 3003, 4004, 5005];
+      for (let idx = 0; idx < layouts.length; idx += 1) {
+        const { balls, state } = layouts[idx];
+        for (const seed of seeds) {
+          const decision = computeAIShot(
+            balls,
+            state,
+            TABLE,
+            GEOMETRY,
+            CONFIG,
+            'medium',
+            makeSeededRng(seed + idx * 37)
+          );
+          const { log, ballsBefore } = executeDecisionInRealEngine(balls, decision);
+
+          // Never miscue, scratch, miss all balls, hit wrong ball first, or pocket early 8
+          expect(log.miscue).toBe(false);
+          expect(log.pocketedBalls.some((p) => p.ballId === 0)).toBe(false);
+          expect(log.firstBallHitId).not.toBeNull();
+          if (!state.requiresPocketCall) {
+            expect(log.pocketedBalls.some((p) => p.ballId === 8)).toBe(false);
+          }
+
+          const myGroup = state.playerGroups[state.currentPlayer];
+          if (state.tableOpen || myGroup === null) {
+            expect(log.firstBallHitId).not.toBe(8);
+          } else if (myGroup === 'solid') {
+            expect(log.firstBallHitId).toBeGreaterThanOrEqual(1);
+            expect(log.firstBallHitId).toBeLessThanOrEqual(7);
+          } else {
+            expect(log.firstBallHitId).toBeGreaterThanOrEqual(9);
+            expect(log.firstBallHitId).toBeLessThanOrEqual(15);
+          }
+
+          // Post-contact cushion or pocket legality
+          const anyObjPocketed = log.pocketedBalls.some((p) => p.ballId !== 0);
+          expect(anyObjPocketed || log.cushionHitAfterContactBallIds.length > 0).toBe(true);
+          expect(ballsBefore.length).toBe(balls.length);
+        }
+      }
+
+      // Verify optional async wrapper returns an identical valid decision
+      const asyncDecision = await computeAIShotAsync(
+        layouts[0].balls,
+        layouts[0].state,
+        TABLE,
+        GEOMETRY,
+        CONFIG,
+        'medium',
+        makeSeededRng(9999)
+      );
+      expect(Number.isFinite(asyncDecision.aimAngle)).toBe(true);
+      expect(asyncDecision.powerNormalized).toBeGreaterThan(0);
     });
   });
 });

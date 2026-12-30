@@ -16,7 +16,6 @@ import type {
   CueObstructionReason,
   CueStrikeInput,
   CueStrikeOutcome,
-  RailBox,
   TableGeometry,
   TipOffsetNormalized,
   TipPointEvaluation,
@@ -24,9 +23,50 @@ import type {
 
 const OBSTRUCTION_ELEV_EPS_RAD = 1e-4;
 const MIN_RAIL_CLEARANCE_S = 0.004;
-const MIN_BALL_CLEARANCE_S = 0.008;
 const MAX_TIP_R2 = 0.99;
 const SEARCH_MAX_R2 = 0.985;
+const TIP_SOFT_KNEE_START = 0.45;
+const TIP_SOFT_KNEE_SPAN = 0.16;
+
+/**
+ * C1-smooth radial soft-knee mapping from UI tip offset (playable up to 0.85R)
+ * to physical cue-ball contact offset:
+ * - Identity for r <= 0.45 so natural roll (b = +0.40R) and standard shots stay exact.
+ * - Smooth tanh compression for r > 0.45:
+ *     r_phys = 0.45 + 0.16 * tanh((r - 0.45) / 0.16)
+ *   mapping 0.60 -> 0.567 and 0.85 -> 0.608 (pro max R*omega/v ≈ 1.52).
+ */
+export function mapUiTipOffsetToPhysical(
+  tip: TipOffsetNormalized
+): TipOffsetNormalized {
+  const a = Number.isFinite(tip.a) ? tip.a : 0;
+  const b = Number.isFinite(tip.b) ? tip.b : 0;
+  const r = Math.hypot(a, b);
+  if (r <= TIP_SOFT_KNEE_START) {
+    return { a, b };
+  }
+  const rPhys =
+    TIP_SOFT_KNEE_START +
+    TIP_SOFT_KNEE_SPAN * Math.tanh((r - TIP_SOFT_KNEE_START) / TIP_SOFT_KNEE_SPAN);
+  const scale = rPhys / r;
+  return { a: a * scale, b: b * scale };
+}
+
+/**
+ * Computes the effective cue-ball launch azimuth in the XY plane after squirt deflection,
+ * using the soft-knee mapped physical tip offset.
+ */
+export function computeEffectiveAimAngle(
+  aimAngle: number,
+  tipOffset: TipOffsetNormalized,
+  config: PhysicsConfig
+): number {
+  if (!config.enableSquirt) {
+    return aimAngle;
+  }
+  const phys = mapUiTipOffsetToPhysical(tipOffset);
+  return aimAngle + phys.a * config.squirtFactor;
+}
 
 /**
  * Maps normalized shot power in [0, 1] linearly to cue delivery speed in [0, config.maxCueSpeed].
@@ -100,7 +140,15 @@ function intersectRayAABB2D(
   return [tMin, tMax];
 }
 
-function distPointToBoxXY(px: number, py: number, box: RailBox): number {
+interface ObstructionBox2D {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  height: number;
+}
+
+function distPointToBoxXY(px: number, py: number, box: ObstructionBox2D): number {
   const dx = px < box.minX ? box.minX - px : px > box.maxX ? px - box.maxX : 0;
   const dy = py < box.minY ? box.minY - py : py > box.maxY ? py - box.maxY : 0;
   return Math.hypot(dx, dy);
@@ -180,6 +228,12 @@ export function evaluateCueConstraints(
     const t = clamp(s / cueLength, 0, 1);
     return config.cueTipRadius + (config.cueButtRadius - config.cueTipRadius) * t;
   };
+  const maxRailShaftRadius = shaftRadiusAt(railCheckRange);
+
+  const railObstacles: ObstructionBox2D[] =
+    geometry.cushionBoxes && geometry.cushionBoxes.length > 0
+      ? [...geometry.railBoxes, ...geometry.cushionBoxes]
+      : [...geometry.railBoxes];
 
   // Pre-filter active potential obstructing balls once per constraint evaluation
   const otherBalls: BallState[] = [];
@@ -211,25 +265,25 @@ export function evaluateCueConstraints(
     let railElevRad = 0;
     let ballElevRad = 0;
 
-    // 1. Rail frame interference against geometry.railBoxes (within active bridge/rail range)
-    for (let i = 0; i < geometry.railBoxes.length; i += 1) {
-      const box = geometry.railBoxes[i];
+    // 1. Wooden rail frame & rubber cushion-nose interference (within active bridge/rail range)
+    for (let i = 0; i < railObstacles.length; i += 1) {
+      const box = railObstacles[i];
       const initHit = intersectRayAABB2D(
         pTipX,
         pTipY,
         bx,
         by,
-        box.minX - config.cueTipRadius,
-        box.maxX + config.cueTipRadius,
-        box.minY - config.cueTipRadius,
-        box.maxY + config.cueTipRadius,
+        box.minX - maxRailShaftRadius,
+        box.maxX + maxRailShaftRadius,
+        box.minY - maxRailShaftRadius,
+        box.maxY + maxRailShaftRadius,
         railCheckRange
       );
       if (initHit === null) {
         continue;
       }
 
-      const rRefined = shaftRadiusAt(initHit[0]);
+      const rRefined = shaftRadiusAt(initHit[1]);
       const refinedHit = intersectRayAABB2D(
         pTipX,
         pTipY,
@@ -245,7 +299,7 @@ export function evaluateCueConstraints(
         continue;
       }
 
-      // If the ray centerline intersects the unexpanded rail box, solve exact 3D cylinder
+      // If the ray centerline intersects the unexpanded obstacle box, solve exact 3D cylinder
       // clearance directly over its entry and exit edges; otherwise evaluate grazing contact
       // with reduced effective vertical half-thickness sqrt(rS^2 - lat^2).
       const rawHit = intersectRayAABB2D(
@@ -280,13 +334,10 @@ export function evaluateCueConstraints(
           railElevRad = phiNeeded;
         }
       } else {
-        const sSamples = [
-          Math.max(refinedHit[0], MIN_RAIL_CLEARANCE_S),
-          Math.max(Math.min(refinedHit[0] + rRefined, refinedHit[1]), MIN_RAIL_CLEARANCE_S),
-          Math.max(refinedHit[1], MIN_RAIL_CLEARANCE_S),
-        ];
-        for (let k = 0; k < sSamples.length; k += 1) {
-          const s = sSamples[k];
+        const sStart = Math.max(refinedHit[0], MIN_RAIL_CLEARANCE_S);
+        const sEnd = Math.max(refinedHit[1], sStart);
+        const sampleCount = 8;
+        const evaluateGrazingAt = (s: number): void => {
           const rS = shaftRadiusAt(s);
           const lat = distPointToBoxXY(pTipX + s * bx, pTipY + s * by, box);
           if (lat < rS) {
@@ -296,11 +347,31 @@ export function evaluateCueConstraints(
               railElevRad = phiSample;
             }
           }
+        };
+
+        for (let k = 0; k <= sampleCount; k += 1) {
+          const s = sStart + ((sEnd - sStart) * k) / sampleCount;
+          evaluateGrazingAt(s);
+        }
+
+        // Also sample near the tapered shaft onset when running nearly parallel to a rail edge
+        const rSlope = (config.cueButtRadius - config.cueTipRadius) / cueLength;
+        if (rSlope > 1e-9) {
+          const latStart = distPointToBoxXY(pTipX + sStart * bx, pTipY + sStart * by, box);
+          if (latStart >= shaftRadiusAt(sStart) && latStart < rRefined) {
+            const sOnset = clamp(
+              (latStart - config.cueTipRadius) / rSlope + 0.002,
+              sStart,
+              sEnd
+            );
+            evaluateGrazingAt(sOnset);
+          }
         }
       }
     }
 
     // 2. Obstructing ball interference against other active balls behind the tip
+    // Exact 3D sphere-tangent clearance for Minkowski radius (R + rS) at lateral offset lat.
     for (let i = 0; i < otherBalls.length; i += 1) {
       const other = otherBalls[i];
       const relX = other.position.x - pTipX;
@@ -311,12 +382,19 @@ export function evaluateCueConstraints(
       }
       const lat = Math.abs(relX * rx + relY * ry);
       const rS = shaftRadiusAt(sProj);
-      if (lat < R + rS) {
-        const effLat = Math.max(0, lat - rS);
-        const halfChord = Math.sqrt(Math.max(0, R * R - effLat * effLat));
-        const zSphere = R + halfChord;
-        const sClear = Math.max(sProj - halfChord * 0.5, MIN_BALL_CLEARANCE_S);
-        const phiBall = solveClearanceElevationRad(zTip, zSphere, sClear, rS);
+      const sumR = R + rS;
+      if (lat < sumR) {
+        const dz = R - zTip;
+        const rEff = Math.sqrt(Math.max(0, sumR * sumR - lat * lat));
+        const dist = Math.hypot(sProj, dz);
+        const phiBall =
+          dist <= rEff
+            ? Math.PI * 0.5
+            : clamp(
+                Math.atan2(dz, sProj) + Math.asin(clamp(rEff / dist, 0, 1)),
+                0,
+                Math.PI * 0.5
+              );
         if (phiBall > ballElevRad) {
           ballElevRad = phiBall;
         }
@@ -642,12 +720,6 @@ export function computeCueStrike(
   const R = table.ballRadius;
   const cueSpeed = Math.max(0, input.cueSpeed);
 
-  // Rigid-body cue-sphere collision impulse magnitude (I = 2/5 * m * R^2 => m*R^2/I = 2.5)
-  const jMag =
-    (1 + config.cueTipRestitution) *
-    ((m * mc) / (m + mc * (1 + 2.5 * sinAlpha * sinAlpha))) *
-    cueSpeed;
-
   const dx = Math.cos(input.aimAngle);
   const dy = Math.sin(input.aimAngle);
   const rx = dy;
@@ -655,7 +727,12 @@ export function computeCueStrike(
   const d = vec3(dx, dy, 0);
 
   if (miscue) {
-    const jMiscue = 0.25 * jMag;
+    // Elevated rigid-body cue-sphere impulse magnitude (slate constrains v_z = 0 => cos^2(phi))
+    const jMagMiscueBase =
+      (1 + config.cueTipRestitution) *
+      ((m * mc) / (m + mc * (cosPhi * cosPhi + 2.5 * sinAlpha * sinAlpha))) *
+      cueSpeed;
+    const jMiscue = 0.25 * jMagMiscueBase;
     const rng = input.rng ?? Math.random;
     const deflectSign = Math.abs(a) > 1e-3 ? Math.sign(a) : rng() < 0.5 ? -1 : 1;
     const deflectDeg = 15 + rng() * 20;
@@ -694,10 +771,25 @@ export function computeCueStrike(
     };
   }
 
-  // Right-handed XY: left of aim vector d = (cos theta, sin theta) is -r = (-sin theta, cos theta),
-  // which corresponds to +delta_theta. Right English (a > 0) squirts slightly to the LEFT (+angle).
-  const squirtAngle = config.enableSquirt ? a * config.squirtFactor : 0;
-  const velAngle = input.aimAngle + squirtAngle;
+  // Apply C1-smooth soft-knee physical mapping so large UI offsets (up to 0.85R)
+  // avoid unphysical speed collapse, excessive R*omega/v, and exaggerated squirt.
+  const physTip = mapUiTipOffsetToPhysical(appliedTipOffset);
+  const aPhys = physTip.a;
+  const bPhys = physTip.b;
+  const r2Phys = aPhys * aPhys + bPhys * bPhys;
+  const cPhys = r2Phys < 1 ? Math.sqrt(1 - r2Phys) : 0;
+  const cosAlphaPhys = cPhys * cosPhi + bPhys * sinPhi;
+  const sinAlphaPhys = Math.sqrt(Math.max(0, 1 - cosAlphaPhys * cosAlphaPhys));
+
+  // Exact elevated rigid-body cue-sphere impulse magnitude:
+  // slate constrains v_z = 0, so effective translational term along sHat is cos^2(phi)
+  const jMag =
+    (1 + config.cueTipRestitution) *
+    ((m * mc) / (m + mc * (cosPhi * cosPhi + 2.5 * sinAlphaPhys * sinAlphaPhys))) *
+    cueSpeed;
+
+  // Right-handed XY: Right English (a > 0) squirts slightly to the LEFT (+angle).
+  const velAngle = computeEffectiveAimAngle(input.aimAngle, appliedTipOffset, config);
 
   const vSpeed = (jMag * cosPhi) / m;
   const initialVelocity = vec3(
@@ -708,9 +800,9 @@ export function computeCueStrike(
 
   // Exact 3D torque impulse: omega = (r_tip x (J * sHat)) / I, I = 0.4 * m * R^2
   const pTipRel = vec3(
-    -c * R * dx + a * R * rx,
-    -c * R * dy + a * R * ry,
-    b * R
+    -cPhys * R * dx + aPhys * R * rx,
+    -cPhys * R * dy + aPhys * R * ry,
+    bPhys * R
   );
   const sHat = vec3(cosPhi * dx, cosPhi * dy, -sinPhi);
   const rawOmega = scaleVec3(crossVec3(pTipRel, sHat), jMag / (0.4 * m * R * R));

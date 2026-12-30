@@ -1,5 +1,10 @@
 import type { TableConfig } from '../config/tableConfig.js';
-import type { TableGeometry } from '../physics/types.js';
+import { clamp, radToDeg } from '../physics/math.js';
+import type {
+  BallMotionMode,
+  PocketId,
+  TableGeometry,
+} from '../physics/types.js';
 import { BALL_COLORS, renderBall2D } from './ballRenderer.js';
 import {
   worldToScreen,
@@ -88,9 +93,15 @@ export class TableRenderer2D {
 
     if (state.showTrails) {
       if (state.comparisonTrails) {
-        this.drawTrailMap(ctx, vp, state.comparisonTrails, true);
+        this.drawTrailMap(ctx, vp, state.comparisonTrails, true, false);
       }
-      this.drawTrailMap(ctx, vp, state.currentTrails, false);
+      this.drawTrailMap(
+        ctx,
+        vp,
+        state.currentTrails,
+        false,
+        Boolean(state.subtleTrails)
+      );
     }
 
     if (
@@ -155,7 +166,7 @@ export class TableRenderer2D {
   private drawPocketCallTargets(
     ctx: CanvasRenderingContext2D,
     vp: TableViewport,
-    calledPocket: import('../physics/types.js').PocketId | null
+    calledPocket: PocketId | null
   ): void {
     ctx.save();
     for (const pocket of this.geometry.pockets) {
@@ -599,7 +610,8 @@ export class TableRenderer2D {
     ctx: CanvasRenderingContext2D,
     vp: TableViewport,
     trails: BallTrailMap,
-    isComparison: boolean
+    isComparison: boolean,
+    subtle = false
   ): void {
     ctx.save();
     ctx.lineCap = 'round';
@@ -631,8 +643,28 @@ export class TableRenderer2D {
       }
 
       ctx.setLineDash([]);
+      if (subtle) {
+        // Match mode: whisper-quiet warm-slate history trails that never compete with active aim guides
+        ctx.lineWidth = ballId === 0 ? 1.5 : 1.25;
+        ctx.strokeStyle =
+          ballId === 0
+            ? 'rgba(226, 232, 240, 0.22)'
+            : 'rgba(226, 232, 240, 0.16)';
+        ctx.beginPath();
+        for (let i = 0; i < points.length; i++) {
+          const s = worldToScreen(vp, points[i].x, points[i].y);
+          if (i === 0) {
+            ctx.moveTo(s.x, s.y);
+          } else {
+            ctx.lineTo(s.x, s.y);
+          }
+        }
+        ctx.stroke();
+        continue;
+      }
+
       if (ballId === 0) {
-        // Batch contiguous sliding/rolling segments to minimize Canvas stroke calls
+        // Lab mode: batch contiguous sliding/rolling segments to minimize Canvas stroke calls
         ctx.lineWidth = 2.4;
         let segStart = 0;
         while (segStart < points.length - 1) {
@@ -678,6 +710,316 @@ export class TableRenderer2D {
     ctx.restore();
   }
 
+  private drawTaperedPath(
+    ctx: CanvasRenderingContext2D,
+    vp: TableViewport,
+    pts: readonly { x: number; y: number; mode?: BallMotionMode }[],
+    lineWidth: number,
+    startAlpha: number,
+    endAlpha: number,
+    colorForMode: (mode: BallMotionMode | undefined) => {
+      r: number;
+      g: number;
+      b: number;
+      alphaScale?: number;
+    }
+  ): number {
+    if (pts.length < 2) {
+      return 0;
+    }
+
+    const cumLen = new Float64Array(pts.length);
+    for (let i = 1; i < pts.length; i++) {
+      cumLen[i] =
+        cumLen[i - 1] +
+        Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    }
+    const totalLen = cumLen[pts.length - 1];
+    if (totalLen <= 1e-5) {
+      return 0;
+    }
+
+    const NUM_BANDS = 18;
+    const bandLen = totalLen / NUM_BANDS;
+
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.lineWidth = lineWidth;
+    ctx.lineCap = 'butt';
+    ctx.lineJoin = 'round';
+
+    let currentBand = -1;
+    let currentMode: BallMotionMode | undefined = undefined;
+    let strokeOpen = false;
+
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[i];
+      const p1 = pts[i + 1];
+      const d0 = cumLen[i];
+      const d1 = cumLen[i + 1];
+      const segLen = d1 - d0;
+      if (segLen <= 1e-9) {
+        continue;
+      }
+
+      const segMode = p1.mode;
+      let band = Math.min(NUM_BANDS - 1, Math.floor(d0 / bandLen));
+      let curD = d0;
+
+      while (curD < d1 - 1e-12) {
+        const nextBoundary = band < NUM_BANDS - 1 ? (band + 1) * bandLen : d1;
+        const subEndD = Math.min(d1, nextBoundary);
+
+        if (subEndD > curD + 1e-12) {
+          const tA = (curD - d0) / segLen;
+          const tB = (subEndD - d0) / segLen;
+          const ax = p0.x + (p1.x - p0.x) * tA;
+          const ay = p0.y + (p1.y - p0.y) * tA;
+          const bx = p0.x + (p1.x - p0.x) * tB;
+          const by = p0.y + (p1.y - p0.y) * tB;
+
+          if (band !== currentBand || segMode !== currentMode) {
+            if (strokeOpen) {
+              ctx.stroke();
+            }
+            const tMid = (band + 0.5) / NUM_BANDS;
+            const baseAlpha = startAlpha + (endAlpha - startAlpha) * tMid;
+            const col = colorForMode(segMode);
+            const alpha = clamp(baseAlpha * (col.alphaScale ?? 1), 0, 1);
+            ctx.strokeStyle = `rgba(${col.r}, ${col.g}, ${col.b}, ${alpha.toFixed(3)})`;
+            ctx.beginPath();
+            const sa = worldToScreen(vp, ax, ay);
+            ctx.moveTo(sa.x, sa.y);
+            currentBand = band;
+            currentMode = segMode;
+            strokeOpen = true;
+          }
+
+          const sb = worldToScreen(vp, bx, by);
+          ctx.lineTo(sb.x, sb.y);
+        }
+
+        curD = subEndD;
+        if (band < NUM_BANDS - 1 && curD >= nextBoundary - 1e-12) {
+          band += 1;
+        } else {
+          break;
+        }
+      }
+    }
+
+    if (strokeOpen) {
+      ctx.stroke();
+    }
+
+    ctx.restore();
+    return totalLen;
+  }
+
+  private drawGhostBall(
+    ctx: CanvasRenderingContext2D,
+    ghostS: { x: number; y: number },
+    rPx: number,
+    aimLocked: boolean
+  ): void {
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(ghostS.x, ghostS.y, rPx, 0, Math.PI * 2);
+    ctx.fillStyle = aimLocked
+      ? 'rgba(52, 211, 153, 0.12)'
+      : 'rgba(255, 255, 255, 0.10)';
+    ctx.fill();
+    ctx.strokeStyle = aimLocked
+      ? 'rgba(52, 211, 153, 0.92)'
+      : 'rgba(255, 255, 255, 0.72)';
+    ctx.lineWidth = aimLocked ? 1.5 : 1.3;
+    ctx.stroke();
+
+    if (aimLocked) {
+      const innerR = rPx + 2.5;
+      const outerR = rPx + 6.5;
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.90)';
+      ctx.lineWidth = 1.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      // 4 subtle precision reticle ticks around the locked ghost ball
+      ctx.moveTo(ghostS.x + innerR, ghostS.y);
+      ctx.lineTo(ghostS.x + outerR, ghostS.y);
+      ctx.moveTo(ghostS.x - innerR, ghostS.y);
+      ctx.lineTo(ghostS.x - outerR, ghostS.y);
+      ctx.moveTo(ghostS.x, ghostS.y + innerR);
+      ctx.lineTo(ghostS.x, ghostS.y + outerR);
+      ctx.moveTo(ghostS.x, ghostS.y - innerR);
+      ctx.lineTo(ghostS.x, ghostS.y - outerR);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawStunTangentTick(
+    ctx: CanvasRenderingContext2D,
+    vp: TableViewport,
+    ghostWorld: { x: number; y: number },
+    tangentDir: { x: number; y: number },
+    cutAngleDeg: number | null,
+    showLabel: boolean
+  ): void {
+    const ghostS = worldToScreen(vp, ghostWorld.x, ghostWorld.y);
+    const tanEnd = worldToScreen(
+      vp,
+      ghostWorld.x + tangentDir.x * 0.22,
+      ghostWorld.y + tangentDir.y * 0.22
+    );
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(203, 213, 225, 0.30)';
+    ctx.lineWidth = 1.1;
+    ctx.lineCap = 'round';
+    ctx.setLineDash([2, 3.5]);
+    ctx.beginPath();
+    ctx.moveTo(ghostS.x, ghostS.y);
+    ctx.lineTo(tanEnd.x, tanEnd.y);
+    ctx.stroke();
+
+    if (showLabel) {
+      ctx.setLineDash([]);
+      ctx.font =
+        '500 10px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      const cutTxt =
+        cutAngleDeg !== null
+          ? `90°切线 · 切角 ${cutAngleDeg.toFixed(1)}°`
+          : '90°切线';
+      const textW = ctx.measureText(cutTxt).width;
+      const maxX = Math.max(8, vp.width - textW - 8);
+      const tx = Math.max(8, Math.min(maxX, tanEnd.x + 5));
+      const ty = Math.max(16, Math.min(vp.height - 16, tanEnd.y));
+
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.72)';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(cutTxt, tx, ty);
+    }
+    ctx.restore();
+  }
+
+  private drawPrimaryAimPolyline(
+    ctx: CanvasRenderingContext2D,
+    vp: TableViewport,
+    points: readonly { x: number; y: number }[],
+    aimLocked: boolean
+  ): void {
+    if (points.length < 2) {
+      return;
+    }
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.lineWidth = 1.5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = aimLocked
+      ? 'rgba(52, 211, 153, 0.92)'
+      : 'rgba(255, 255, 255, 0.78)';
+    ctx.beginPath();
+    for (let i = 0; i < points.length; i++) {
+      const s = worldToScreen(vp, points[i].x, points[i].y);
+      if (i === 0) {
+        ctx.moveTo(s.x, s.y);
+      } else {
+        ctx.lineTo(s.x, s.y);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawCueEndMarker(
+    ctx: CanvasRenderingContext2D,
+    endS: { x: number; y: number },
+    pocketed: boolean,
+    endMode: BallMotionMode | undefined
+  ): void {
+    ctx.save();
+    ctx.setLineDash([]);
+    if (pocketed) {
+      ctx.beginPath();
+      ctx.arc(endS.x, endS.y, 10.5, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(251, 113, 133, 0.30)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(endS.x, endS.y, 6.8, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(244, 63, 94, 0.28)';
+      ctx.fill();
+      ctx.strokeStyle = '#fb7185';
+      ctx.lineWidth = 2.0;
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(endS.x, endS.y, 2.4, 0, Math.PI * 2);
+      ctx.fillStyle =
+        endMode === 'sliding'
+          ? 'rgba(56, 189, 248, 0.50)'
+          : 'rgba(241, 245, 249, 0.42)';
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  private findFirstHitPointIndex(
+    points: readonly { x: number; y: number }[],
+    ghostPos: { x: number; y: number }
+  ): number {
+    let bestIdx = 0;
+    let bestDistSq = Infinity;
+    for (let i = 0; i < points.length; i++) {
+      const dx = points[i].x - ghostPos.x;
+      const dy = points[i].y - ghostPos.y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestIdx = i;
+        if (dSq < 1e-8) {
+          break;
+        }
+      }
+    }
+    return bestIdx;
+  }
+
+  private findFirstCushionBounceIndex(
+    points: readonly { x: number; y: number }[]
+  ): number {
+    const nearX = this.geometry.halfLength - this.table.ballRadius - 0.018;
+    const nearY = this.geometry.halfWidth - this.table.ballRadius - 0.018;
+
+    for (let i = 1; i < points.length - 1; i++) {
+      const prev = points[i - 1];
+      const curr = points[i];
+      const next = points[i + 1];
+
+      const v1x = curr.x - prev.x;
+      const v1y = curr.y - prev.y;
+      const v2x = next.x - curr.x;
+      const v2y = next.y - curr.y;
+      const len1 = Math.hypot(v1x, v1y);
+      const len2 = Math.hypot(v2x, v2y);
+      if (len1 <= 1e-6 || len2 <= 1e-6) {
+        continue;
+      }
+
+      const dot = (v1x * v2x + v1y * v2y) / (len1 * len2);
+      const isNearRail =
+        Math.abs(curr.x) >= nearX || Math.abs(curr.y) >= nearY;
+
+      if (dot < 0.85 || (isNearRail && dot < 0.985)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   private drawAimGuides(
     ctx: CanvasRenderingContext2D,
     vp: TableViewport,
@@ -687,137 +1029,202 @@ export class TableRenderer2D {
     const traj =
       state.aimGuideMode === 'pro-tangent' ? (state.trajectoryPreview ?? null) : null;
     const rPx = this.table.ballRadius * vp.scale;
+    const aimLocked = Boolean(state.aimLocked);
+    const showTangentLabel = state.showTangentLabel === true;
+
+    const cueSpinColor = (mode: BallMotionMode | undefined) =>
+      mode === 'sliding'
+        ? { r: 56, g: 189, b: 248, alphaScale: 1.0 }
+        : { r: 241, g: 245, b: 249, alphaScale: 0.82 };
+
+    const targetBeamColor = () => ({ r: 250, g: 204, b: 21, alphaScale: 1.0 });
 
     // -------------------------------------------------------------------------
     // Mode A: Full Real-Physics Long Spin Trajectory Preview ('pro-tangent')
-    // Shows curved cue-ball path (follow/draw/swerve/English rebounds) AND
-    // full struck target-ball path (including throw & cushion rebounds)
+    // Clean visual hierarchy: crisp solid primary aim line + smoothly fading
+    // amber target beam + smoothly fading post-impact cyan/white spin curve.
     // -------------------------------------------------------------------------
     if (traj && traj.cuePath.points.length >= 2) {
+      const cPts = traj.cuePath.points;
       ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
 
-      // 1. Subtle 90° stun reference line at impact so follow/draw deviation is obvious
-      if (preview && preview.hitKind === 'ball' && preview.tangentDir) {
-        const ghostS = worldToScreen(vp, preview.ghostPos.x, preview.ghostPos.y);
-        const tanEnd = worldToScreen(
-          vp,
-          preview.ghostPos.x + preview.tangentDir.x * 0.42,
-          preview.ghostPos.y + preview.tangentDir.y * 0.42
-        );
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.34)';
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash([3, 4]);
-        ctx.beginPath();
-        ctx.moveTo(ghostS.x, ghostS.y);
-        ctx.lineTo(tanEnd.x, tanEnd.y);
-        ctx.stroke();
+      // Case A1: Real-physics trajectory impacts an object ball -> derive ALL impact
+      // geometry directly from traj (zero squirt split with non-squirt preview!).
+      if (traj.firstHitGhostPos && traj.targetImpactPos) {
+        const ghostWorld = traj.firstHitGhostPos;
+        const targetWorld = traj.targetImpactPos;
+        const hitIdx = this.findFirstHitPointIndex(cPts, ghostWorld);
 
-        ctx.setLineDash([]);
-        ctx.font =
-          '500 10px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-        ctx.fillStyle = 'rgba(203, 213, 225, 0.72)';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        const cutTxt =
-          preview.cutAngleDeg !== null
-            ? `90°切线 · 切角 ${preview.cutAngleDeg.toFixed(1)}°`
-            : '90°切线';
-        ctx.fillText(cutTxt, tanEnd.x + 5, tanEnd.y);
-      }
-
-      // 2. Struck target ball long predicted trajectory (golden-amber)
-      if (traj.targetPath && traj.targetPath.points.length >= 2) {
-        const tPts = traj.targetPath.points;
-        ctx.setLineDash([8, 4]);
-        ctx.lineWidth = 2.4;
-        ctx.strokeStyle = 'rgba(250, 204, 21, 0.92)';
-        ctx.beginPath();
-        for (let i = 0; i < tPts.length; i++) {
-          const s = worldToScreen(vp, tPts[i].x, tPts[i].y);
-          if (i === 0) {
-            ctx.moveTo(s.x, s.y);
-          } else {
-            ctx.lineTo(s.x, s.y);
+        // Actual pre-impact approach vector immediately entering firstHitGhostPos
+        let anchorIdx = 0;
+        for (let k = hitIdx - 1; k >= 0; k--) {
+          if (
+            Math.hypot(ghostWorld.x - cPts[k].x, ghostWorld.y - cPts[k].y) >= 0.02
+          ) {
+            anchorIdx = k;
+            break;
           }
         }
-        ctx.stroke();
+        const rawInX = ghostWorld.x - cPts[anchorIdx].x;
+        const rawInY = ghostWorld.y - cPts[anchorIdx].y;
+        const rawInLen = Math.hypot(rawInX, rawInY);
+        const inDirX = rawInLen > 1e-6 ? rawInX / rawInLen : Math.cos(state.aimAngle);
+        const inDirY = rawInLen > 1e-6 ? rawInY / rawInLen : Math.sin(state.aimAngle);
 
-        // End marker for target ball (emerald-gold ring if predicted to pocket!)
-        const tLast = tPts[tPts.length - 1];
-        const tLastS = worldToScreen(vp, tLast.x, tLast.y);
-        ctx.setLineDash([]);
-        ctx.beginPath();
-        ctx.arc(tLastS.x, tLastS.y, traj.targetPath.pocketed ? 6.5 : 3.5, 0, Math.PI * 2);
-        if (traj.targetPath.pocketed) {
-          ctx.fillStyle = 'rgba(16, 185, 129, 0.28)';
-          ctx.fill();
-          ctx.strokeStyle = '#34d399';
-          ctx.lineWidth = 2;
-          ctx.stroke();
-        } else {
-          ctx.fillStyle = 'rgba(250, 204, 21, 0.95)';
-          ctx.fill();
+        const rawObjX = targetWorld.x - ghostWorld.x;
+        const rawObjY = targetWorld.y - ghostWorld.y;
+        const rawObjLen = Math.hypot(rawObjX, rawObjY);
+        const objDirX = rawObjLen > 1e-9 ? rawObjX / rawObjLen : inDirX;
+        const objDirY = rawObjLen > 1e-9 ? rawObjY / rawObjLen : inDirY;
+
+        const dotDO = inDirX * objDirX + inDirY * objDirY;
+        const cutAngleDeg = radToDeg(Math.acos(clamp(dotDO, 0, 1)));
+        const tRawX = inDirX - dotDO * objDirX;
+        const tRawY = inDirY - dotDO * objDirY;
+        const tLen = Math.hypot(tRawX, tRawY);
+        const tangentDir =
+          tLen > 1e-4 ? { x: tRawX / tLen, y: tRawY / tLen } : null;
+
+        // 1. Ultra-subtle 90° stun reference tick (label only in Lab mode)
+        if (tangentDir) {
+          this.drawStunTangentTick(
+            ctx,
+            vp,
+            ghostWorld,
+            tangentDir,
+            cutAngleDeg,
+            showTangentLabel
+          );
         }
-      }
 
-      // 3. Cue ball long predicted trajectory (cyan while sliding/curving, white while pure rolling)
-      const cPts = traj.cuePath.points;
-      ctx.setLineDash([7, 4]);
-      ctx.lineWidth = 2.3;
-      let segStart = 0;
-      while (segStart < cPts.length - 1) {
-        const isSlide = cPts[segStart + 1].mode === 'sliding';
-        let segEnd = segStart + 1;
-        while (
-          segEnd < cPts.length - 1 &&
-          (cPts[segEnd + 1].mode === 'sliding') === isSlide
-        ) {
-          segEnd++;
+        // 2. Struck target ball trajectory: sleek smoothly fading solid amber-gold beam
+        if (traj.targetPath && traj.targetPath.points.length >= 2) {
+          const tPts = traj.targetPath.points;
+          this.drawTaperedPath(
+            ctx,
+            vp,
+            tPts,
+            2.2,
+            0.90,
+            0.12,
+            targetBeamColor
+          );
+
+          // Glowing emerald pocket-target ring only when predicted to pocket
+          if (traj.targetPath.pocketed) {
+            const tLast = tPts[tPts.length - 1];
+            const tLastS = worldToScreen(vp, tLast.x, tLast.y);
+            ctx.save();
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.arc(tLastS.x, tLastS.y, 10.5, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(52, 211, 153, 0.32)';
+            ctx.lineWidth = 1.25;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(tLastS.x, tLastS.y, 6.8, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(16, 185, 129, 0.24)';
+            ctx.fill();
+            ctx.strokeStyle = '#34d399';
+            ctx.lineWidth = 2.0;
+            ctx.stroke();
+            ctx.restore();
+          }
         }
-        ctx.strokeStyle = isSlide
-          ? 'rgba(56, 189, 248, 0.95)'
-          : 'rgba(241, 245, 249, 0.85)';
-        ctx.beginPath();
-        const p0 = worldToScreen(vp, cPts[segStart].x, cPts[segStart].y);
-        ctx.moveTo(p0.x, p0.y);
-        for (let i = segStart + 1; i <= segEnd; i++) {
-          const p = worldToScreen(vp, cPts[i].x, cPts[i].y);
-          ctx.lineTo(p.x, p.y);
+
+        // 3. Post-impact cue ball spin trajectory ONLY (never double-drawn on aim line)
+        const postImpactPts = cPts.slice(hitIdx);
+        if (postImpactPts.length >= 2) {
+          const postLen = this.drawTaperedPath(
+            ctx,
+            vp,
+            postImpactPts,
+            2.0,
+            0.88,
+            0.12,
+            cueSpinColor
+          );
+          if (traj.cuePath.pocketed || postLen > 0.015) {
+            const cLast = postImpactPts[postImpactPts.length - 1];
+            const cLastS = worldToScreen(vp, cLast.x, cLast.y);
+            this.drawCueEndMarker(
+              ctx,
+              cLastS,
+              traj.cuePath.pocketed,
+              cLast.mode
+            );
+          }
+        } else if (traj.cuePath.pocketed) {
+          const cLast = cPts[cPts.length - 1];
+          const cLastS = worldToScreen(vp, cLast.x, cLast.y);
+          this.drawCueEndMarker(ctx, cLastS, true, cLast.mode);
         }
-        ctx.stroke();
-        segStart = segEnd;
-      }
 
-      // End marker for cue ball (rose warning ring if predicted to scratch!)
-      const cLast = cPts[cPts.length - 1];
-      const cLastS = worldToScreen(vp, cLast.x, cLast.y);
-      ctx.setLineDash([]);
-      ctx.beginPath();
-      ctx.arc(cLastS.x, cLastS.y, traj.cuePath.pocketed ? 6.5 : 3.5, 0, Math.PI * 2);
-      if (traj.cuePath.pocketed) {
-        ctx.fillStyle = 'rgba(244, 63, 94, 0.30)';
-        ctx.fill();
-        ctx.strokeStyle = '#fb7185';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-      } else {
-        ctx.fillStyle = '#38bdf8';
-        ctx.fill();
-      }
+        // 4. Primary solid aim line (Cue ball -> First hit point)
+        const preImpactPts =
+          hitIdx >= 1
+            ? [...cPts.slice(0, hitIdx), ghostWorld]
+            : [cPts[0], ghostWorld];
+        this.drawPrimaryAimPolyline(ctx, vp, preImpactPts, aimLocked);
 
-      // 4. Translucent ghost ball at exact first impact point
-      const ghostWorld = traj.firstHitGhostPos ?? preview?.ghostPos ?? null;
-      if (ghostWorld) {
+        // 5. Clean ghost ball ring at exact real-physics first impact
         const ghostS = worldToScreen(vp, ghostWorld.x, ghostWorld.y);
-        ctx.beginPath();
-        ctx.arc(ghostS.x, ghostS.y, rPx, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.11)';
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
-        ctx.lineWidth = 1.25;
-        ctx.stroke();
+        this.drawGhostBall(ctx, ghostS, rPx, aimLocked);
+
+        ctx.restore();
+        return;
+      }
+
+      // Case A2: No object ball struck; check for first real cushion contact
+      const bounceIdx =
+        traj.cuePath.cushionBounces > 0
+          ? this.findFirstCushionBounceIndex(cPts)
+          : -1;
+
+      if (bounceIdx > 0) {
+        // Post-cushion spin rebound curve
+        const postBouncePts = cPts.slice(bounceIdx);
+        const postLen = this.drawTaperedPath(
+          ctx,
+          vp,
+          postBouncePts,
+          2.0,
+          0.88,
+          0.12,
+          cueSpinColor
+        );
+        if (traj.cuePath.pocketed || postLen > 0.015) {
+          const cLast = postBouncePts[postBouncePts.length - 1];
+          const cLastS = worldToScreen(vp, cLast.x, cLast.y);
+          this.drawCueEndMarker(ctx, cLastS, traj.cuePath.pocketed, cLast.mode);
+        }
+
+        // Primary solid aim line to exact cushion contact + ghost ball
+        this.drawPrimaryAimPolyline(ctx, vp, cPts.slice(0, bounceIdx + 1), aimLocked);
+        const bounceS = worldToScreen(vp, cPts[bounceIdx].x, cPts[bounceIdx].y);
+        this.drawGhostBall(ctx, bounceS, rPx, aimLocked);
+      } else {
+        // Case A3: Open-table curved path (soft shot or straight into pocket)
+        this.drawTaperedPath(
+          ctx,
+          vp,
+          cPts,
+          2.0,
+          0.88,
+          0.12,
+          aimLocked
+            ? () => ({ r: 52, g: 211, b: 153, alphaScale: 1.0 })
+            : cueSpinColor
+        );
+        const cLast = cPts[cPts.length - 1];
+        const cLastS = worldToScreen(vp, cLast.x, cLast.y);
+        this.drawCueEndMarker(ctx, cLastS, traj.cuePath.pocketed, cLast.mode);
+
+        if (!traj.cuePath.pocketed && aimLocked) {
+          const ghostS = worldToScreen(vp, cLast.x, cLast.y);
+          this.drawGhostBall(ctx, ghostS, rPx, true);
+        }
       }
 
       ctx.restore();
@@ -825,42 +1232,32 @@ export class TableRenderer2D {
     }
 
     // -------------------------------------------------------------------------
-    // Mode B: Extended Geometric Aim Guide ('standard' or fallback)
+    // Mode B: Clean Classic Solid Aim Guide ('standard' or fallback)
     // -------------------------------------------------------------------------
     if (!preview) {
       return;
     }
 
-    const cueS = worldToScreen(vp, preview.cuePos.x, preview.cuePos.y);
     const ghostS = worldToScreen(vp, preview.ghostPos.x, preview.ghostPos.y);
-
     ctx.save();
 
-    // 1. Primary dashed cue-to-ghost aim line
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.74)';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([6, 5]);
-    ctx.beginPath();
-    ctx.moveTo(cueS.x, cueS.y);
-    ctx.lineTo(ghostS.x, ghostS.y);
-    ctx.stroke();
-
-    // 2. Translucent ghost ball ring at exact impact position
-    ctx.setLineDash([]);
-    ctx.beginPath();
-    ctx.arc(ghostS.x, ghostS.y, rPx, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.11)';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.68)';
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-
-    // 3. Extended object-ball line of centers & cue-ball tangent line
+    // 1. Subtle short 90° stun tick & solid tapered golden target line when hitting a ball
     if (
       preview.hitKind === 'ball' &&
       preview.targetBallPos &&
       preview.objectDir
     ) {
+      if (preview.tangentDir) {
+        this.drawStunTangentTick(
+          ctx,
+          vp,
+          preview.ghostPos,
+          preview.tangentDir,
+          preview.cutAngleDeg,
+          showTangentLabel
+        );
+      }
+
       const halfL = this.geometry.halfLength;
       const halfW = this.geometry.halfWidth;
       const ox = preview.targetBallPos.x;
@@ -868,8 +1265,8 @@ export class TableRenderer2D {
       const dx = preview.objectDir.x;
       const dy = preview.objectDir.y;
 
-      // Clip extended target line cleanly to playing bounds (up to 1.35 m)
-      let maxT = 1.35;
+      // Clip medium-length target line cleanly to playing bounds
+      let maxT = 1.05;
       if (Math.abs(dx) > 1e-6) {
         const tx = ((dx > 0 ? halfL : -halfL) - ox) / dx;
         if (tx > 0) maxT = Math.min(maxT, tx);
@@ -879,37 +1276,30 @@ export class TableRenderer2D {
         if (ty > 0) maxT = Math.min(maxT, ty);
       }
 
-      const objStart = worldToScreen(vp, ox, oy);
-      const objEnd = worldToScreen(vp, ox + dx * maxT, oy + dy * maxT);
-
-      ctx.strokeStyle = 'rgba(253, 224, 71, 0.90)';
-      ctx.lineWidth = 2.0;
-      ctx.beginPath();
-      ctx.moveTo(objStart.x, objStart.y);
-      ctx.lineTo(objEnd.x, objEnd.y);
-      ctx.stroke();
-
-      ctx.fillStyle = 'rgba(253, 224, 71, 0.95)';
-      ctx.beginPath();
-      ctx.arc(objEnd.x, objEnd.y, 3.0, 0, Math.PI * 2);
-      ctx.fill();
-
-      if (preview.tangentDir) {
-        const tanLen = 0.55;
-        const tEnd = worldToScreen(
-          vp,
-          preview.ghostPos.x + preview.tangentDir.x * tanLen,
-          preview.ghostPos.y + preview.tangentDir.y * tanLen
-        );
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
-        ctx.lineWidth = 1.6;
-        ctx.setLineDash([5, 4]);
-        ctx.beginPath();
-        ctx.moveTo(ghostS.x, ghostS.y);
-        ctx.lineTo(tEnd.x, tEnd.y);
-        ctx.stroke();
-      }
+      this.drawTaperedPath(
+        ctx,
+        vp,
+        [
+          { x: ox, y: oy },
+          { x: ox + dx * maxT, y: oy + dy * maxT },
+        ],
+        2.1,
+        0.90,
+        0.16,
+        targetBeamColor
+      );
     }
+
+    // 2. Crisp solid cue-to-ghost primary aim line
+    this.drawPrimaryAimPolyline(
+      ctx,
+      vp,
+      [preview.cuePos, preview.ghostPos],
+      aimLocked
+    );
+
+    // 3. Clean ghost ball ring (with emerald lock indicator when aimLocked)
+    this.drawGhostBall(ctx, ghostS, rPx, aimLocked);
 
     ctx.restore();
   }
@@ -938,15 +1328,15 @@ export class TableRenderer2D {
     const tipHalfW = Math.max(2.1, 0.0056 * vp.scale);
     const buttHalfW = Math.max(4.4, 0.013 * vp.scale);
     const elevationDeg = state.cueConstraint?.minElevationDeg ?? 0;
+    const cueAlpha = state.canStrike === false ? 0.58 : 1;
 
+    // 1. Cue shadow on cloth using fixed world directional offset (bottom-right, matching ball shadows)
+    const shadowDx = 3 + Math.min(10, elevationDeg * 0.35);
+    const shadowDy = 4.5 + Math.min(12, elevationDeg * 0.45);
     ctx.save();
-    ctx.translate(cueScreen.x, cueScreen.y);
+    ctx.globalAlpha = cueAlpha;
+    ctx.translate(cueScreen.x + shadowDx, cueScreen.y + shadowDy);
     ctx.rotate(backAngle);
-
-    // 1. Cue shadow on cloth (offsets slightly more when elevated over a rail)
-    const shadowShift = 3.5 + Math.min(12, elevationDeg * 0.45);
-    ctx.save();
-    ctx.translate(0, shadowShift);
     ctx.beginPath();
     ctx.moveTo(tipStartPx, -tipHalfW);
     ctx.lineTo(tipStartPx + cueLenPx, -buttHalfW);
@@ -956,6 +1346,12 @@ export class TableRenderer2D {
     ctx.fillStyle = 'rgba(0, 0, 0, 0.30)';
     ctx.fill();
     ctx.restore();
+
+    // 2. Cue stick body
+    ctx.save();
+    ctx.globalAlpha = cueAlpha;
+    ctx.translate(cueScreen.x, cueScreen.y);
+    ctx.rotate(backAngle);
 
     const drawSegment = (
       x0: number,
@@ -1005,24 +1401,42 @@ export class TableRenderer2D {
     // Floating elevation/obstruction pill near the cue shaft when obstructed/elevated
     if (state.cueConstraint && elevationDeg > 1.5) {
       const badgeDist = tipStartPx + Math.min(92, cueLenPx * 0.22);
-      const bx = Math.max(
-        78,
-        Math.min(vp.width - 78, cueScreen.x + Math.cos(backAngle) * badgeDist)
-      );
-      const by = Math.max(
-        24,
-        Math.min(vp.height - 24, cueScreen.y + Math.sin(backAngle) * badgeDist - 18)
-      );
       const highBallLocked = state.cueConstraint.minPlayableB >= 0;
-      const text = highBallLocked
-        ? `贴库限高杆 · 抬杆 ${elevationDeg.toFixed(1)}°`
-        : `近库抬杆 φ = ${elevationDeg.toFixed(1)}°`;
+      const degStr = elevationDeg.toFixed(1);
+      const reason = state.cueConstraint.obstructionReason;
+      let text: string;
+      if (reason === 'ball') {
+        text = highBallLocked
+          ? `障碍球限高杆 · 抬杆 ${degStr}°`
+          : `障碍微抬杆 φ = ${degStr}°`;
+      } else if (reason === 'both') {
+        text = highBallLocked
+          ? `库+球限高杆 · 抬杆 ${degStr}°`
+          : `近库+障碍抬杆 φ = ${degStr}°`;
+      } else {
+        text = highBallLocked
+          ? `贴库限高杆 · 抬杆 ${degStr}°`
+          : `近库抬杆 φ = ${degStr}°`;
+      }
 
       ctx.save();
       ctx.font =
         '600 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
       const w = ctx.measureText(text).width + 16;
       const h = 22;
+      const halfBadgeW = w * 0.5 + 8;
+      const bx = Math.max(
+        halfBadgeW,
+        Math.min(
+          Math.max(halfBadgeW, vp.width - halfBadgeW),
+          cueScreen.x + Math.cos(backAngle) * badgeDist
+        )
+      );
+      const by = Math.max(
+        24,
+        Math.min(vp.height - 24, cueScreen.y + Math.sin(backAngle) * badgeDist - 18)
+      );
+
       drawRoundedRect(ctx, bx - w * 0.5, by - h * 0.5, w, h, 11);
       ctx.fillStyle = highBallLocked
         ? 'rgba(159, 18, 57, 0.90)'

@@ -836,4 +836,136 @@ describe('Chinese8BallRules (CBSA standard)', () => {
     expect(finalState.winner).toBe(1);
     expect(finalState.lastFoul).toBe('none');
   });
+
+  it('18. keeps table open when an open-table legal shot pockets both solid and stripe in the same shot', () => {
+    const rules = new Chinese8BallRules(CHINESE_8_BALL_TABLE);
+    const afterBreak = setupOpenTablePlaying(rules);
+    const afterDualPot = makePocketed(afterBreak, [2, 9]);
+
+    const state = rules.evaluateShot(
+      makeShotLog({
+        firstBallHitId: 2,
+        cushionHitBallIds: [0],
+        cushionHitAfterContactBallIds: [0],
+        pocketedBalls: [
+          { ballId: 2, pocketId: 'top-right', time: 0.45 },
+          { ballId: 9, pocketId: 'bottom-right', time: 0.55 },
+        ],
+      }),
+      afterDualPot
+    );
+
+    expect(state.phase).toBe('playing');
+    expect(state.lastFoul).toBe('none');
+    expect(state.tableOpen).toBe(true);
+    expect(state.playerGroups).toEqual({ 1: null, 2: null });
+    expect(state.currentPlayer).toBe(1);
+    expect(state.ballInHand).toBe('none');
+
+    // Subsequent shot pocketing only a stripe now locks Player 1 to stripe
+    const afterStripeOnly = makePocketed(afterDualPot, [10]);
+    const lockedState = rules.evaluateShot(
+      makeShotLog({
+        firstBallHitId: 10,
+        cushionHitBallIds: [],
+        cushionHitAfterContactBallIds: [],
+        pocketedBalls: [{ ballId: 10, pocketId: 'top-mid', time: 0.4 }],
+      }),
+      afterStripeOnly
+    );
+    expect(lockedState.tableOpen).toBe(false);
+    expect(lockedState.playerGroups).toEqual({ 1: 'stripe', 2: 'solid' });
+    expect(lockedState.currentPlayer).toBe(1);
+  });
+
+  it('19. enters break-foul-choice on illegal break + cue scratch and awards kitchen BIH if accepted', () => {
+    const rules = new Chinese8BallRules(CHINESE_8_BALL_TABLE);
+    const { balls } = rules.resetMatch(1, createSeededRng(202));
+    const afterScratch = makePocketed(balls, [0]);
+
+    // Only 2 object balls hit cushions (< 4), no object ball pocketed, AND cue ball scratched
+    const foulState = rules.evaluateShot(
+      makeShotLog({
+        firstBallHitId: 1,
+        cushionHitBallIds: [0, 1, 9],
+        cushionHitAfterContactBallIds: [0, 1, 9],
+        pocketedBalls: [{ ballId: 0, pocketId: 'bottom-left', time: 0.85 }],
+      }),
+      afterScratch
+    );
+
+    expect(foulState.phase).toBe('break-foul-choice');
+    expect(foulState.currentPlayer).toBe(2);
+    expect(foulState.lastFoul).toBe('illegal-break');
+    expect(foulState.tableOpen).toBe(true);
+
+    // Accepting the illegal break table with scratch grants behind-head-string BIH
+    const accepted = rules.resolveBreakFoulChoice('accept');
+    expect(accepted.action).toBe('continue');
+    expect(accepted.state.phase).toBe('playing');
+    expect(accepted.state.currentPlayer).toBe(2);
+    expect(accepted.state.tableOpen).toBe(true);
+    expect(accepted.state.ballInHand).toBe('behind-head-string');
+
+    // Re-rack choice must clear the pending scratch flag so a later non-scratch illegal break gives 'none'
+    const rulesRerack = new Chinese8BallRules(CHINESE_8_BALL_TABLE);
+    const { balls: b2 } = rulesRerack.resetMatch(1, createSeededRng(203));
+    rulesRerack.evaluateShot(
+      makeShotLog({
+        firstBallHitId: 1,
+        cushionHitBallIds: [0, 1, 2],
+        cushionHitAfterContactBallIds: [0, 1, 2],
+        pocketedBalls: [{ ballId: 0, pocketId: 'top-left', time: 0.8 }],
+      }),
+      makePocketed(b2, [0])
+    );
+    const rerackRes = rulesRerack.resolveBreakFoulChoice('rerack-opponent');
+    expect(rerackRes.action).toBe('rerack');
+    expect(rerackRes.state.phase).toBe('break');
+    expect(rerackRes.state.currentPlayer).toBe(2);
+
+    // Subsequent clean illegal break (no scratch) accepted -> ballInHand must be 'none'
+    const secondIllegal = rulesRerack.evaluateShot(
+      makeShotLog({
+        firstBallHitId: 1,
+        cushionHitBallIds: [1, 2, 9],
+        cushionHitAfterContactBallIds: [1, 2, 9],
+        pocketedBalls: [],
+      }),
+      b2
+    );
+    expect(secondIllegal.phase).toBe('break-foul-choice');
+    const acceptClean = rulesRerack.resolveBreakFoulChoice('accept');
+    expect(acceptClean.state.ballInHand).toBe('none');
+  });
+
+  it('20. treats break pocketing ONLY the 8-ball with 3 object cushion hits (no scratch) as a valid break', () => {
+    const rules = new Chinese8BallRules(CHINESE_8_BALL_TABLE);
+    const { balls } = rules.resetMatch(1, createSeededRng(303));
+    const afterBreakEightOnly = makePocketed(balls, [8]);
+
+    // 8-ball counts as an object ball on the break, so even with only 3 object cushion hits it is valid
+    const state = rules.evaluateShot(
+      makeShotLog({
+        firstBallHitId: 1,
+        cushionHitBallIds: [1, 2, 9],
+        cushionHitAfterContactBallIds: [1, 2, 9],
+        pocketedBalls: [{ ballId: 8, pocketId: 'top-mid', time: 0.75 }],
+      }),
+      afterBreakEightOnly
+    );
+
+    expect(state.phase).toBe('break-eight-choice');
+    expect(state.currentPlayer).toBe(1);
+    expect(state.breakEightWithFoul).toBe(false);
+    expect(state.lastFoul).toBe('none');
+    expect(state.tableOpen).toBe(true);
+
+    const resolved = rules.resolveBreakEightChoice('spot-and-continue');
+    expect(resolved.action).toBe('spot-eight');
+    expect(resolved.state.phase).toBe('playing');
+    expect(resolved.state.currentPlayer).toBe(1);
+    expect(resolved.state.ballInHand).toBe('none');
+    expect(resolved.state.remainingByGroup.eightOnTable).toBe(true);
+  });
 });

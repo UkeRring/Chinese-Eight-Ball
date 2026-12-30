@@ -59,6 +59,10 @@ export interface TableRenderState {
   isCharging: boolean;
   /** True when balls are resting and player can aim/strike */
   canShoot: boolean;
+  /** Optional distinction from canShoot when aiming is allowed before striking (e.g. awaiting 8-ball pocket call) */
+  canStrike?: boolean;
+  /** True when the player has locked the current aim direction for fine adjustment / pullback */
+  aimLocked?: boolean;
   /** True when player is in free-drag ball placement mode */
   moveBallsMode: boolean;
   /** ID of ball currently being dragged in sandbox mode, if any */
@@ -70,6 +74,10 @@ export interface TableRenderState {
   /** Real-physics simulated long spin trajectory preview (cue ball + struck object ball) */
   trajectoryPreview?: ShotTrajectoryPreview | null;
   showTrails: boolean;
+  /** When true (Match mode), renders past-shot trails in subtle low-opacity slate so they never compete with active aim guides */
+  subtleTrails?: boolean;
+  /** When true (Lab mode), displays the numeric 90° stun tangent & cut-angle cloth label */
+  showTangentLabel?: boolean;
   currentTrails: BallTrailMap;
   /** Optional previous shot trails kept for side-by-side comparison */
   comparisonTrails: BallTrailMap | null;

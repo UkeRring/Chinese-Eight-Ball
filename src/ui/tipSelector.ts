@@ -8,14 +8,14 @@ export interface TipSelectorCallbacks {
   onChange: (offset: TipOffsetNormalized) => void;
 }
 
-type TipStatusKey = 'normal' | 'elevated' | 'rail' | 'ball' | 'both' | 'miscue';
+type TipStatusKey = 'normal' | 'elevated' | 'rail' | 'ball' | 'both';
 
-const CANVAS_CSS_SIZE = 196;
-const CENTER = 98;
-const BALL_RADIUS_PX = 82;
+const CANVAS_CSS_SIZE = 148;
+const CENTER = 74;
+const BALL_RADIUS_PX = 62;
 const NATURAL_ROLL_RATIO = 0.4;
 const MAX_DRAG_RADIUS = 0.84;
-const OBSTRUCTION_GRID_N = 48;
+const OBSTRUCTION_GRID_N = 44;
 const OBSTRUCTION_DISK_MAX_R2 = 0.98;
 
 function sanitizeOffset(offset: TipOffsetNormalized, maxRadius: number): TipOffsetNormalized {
@@ -51,9 +51,7 @@ function formatVerticalOffset(b: number): string {
 }
 
 function statusMetaFor(
-  constraint: CueConstraintResult | null,
-  tipOffset: TipOffsetNormalized,
-  maxSafeRadius: number
+  constraint: CueConstraintResult | null
 ): { key: TipStatusKey; label: string } {
   if (constraint !== null && constraint.obstructionReason !== 'none') {
     // Only show high-ball lock warning when center/low shots are genuinely blocked (minPlayableB >= 0)
@@ -75,18 +73,7 @@ function statusMetaFor(
     }
   }
 
-  const req = constraint !== null ? constraint.requestedTipOffset : tipOffset;
-  const reqR = Math.hypot(req.a, req.b);
-  const reqWouldMiscue =
-    constraint !== null
-      ? constraint.wouldMiscue || constraint.evaluateTipPoint(req.a, req.b).wouldMiscue
-      : false;
-
-  if (reqWouldMiscue || reqR > maxSafeRadius + 1e-3) {
-    return { key: 'miscue', label: '滑杆区' };
-  }
-
-  return { key: 'normal', label: '正常' };
+  return { key: 'normal', label: '自由打点' };
 }
 
 export class TipSelectorWidget {
@@ -358,7 +345,7 @@ export class TipSelectorWidget {
       constraint?.maxSafeRadius ?? DEFAULT_PHYSICS_CONFIG.maxSafeTipOffsetRatio;
 
     // 1. Update status badge & elevation pill
-    const status = statusMetaFor(constraint, this.tipOffset, maxSafeRadius);
+    const status = statusMetaFor(constraint);
     if (this.badgeEl.textContent !== status.label) {
       this.badgeEl.textContent = status.label;
     }
@@ -437,12 +424,12 @@ export class TipSelectorWidget {
 
     // 3D sphere shading gradient
     const sphereGrad = ctx.createRadialGradient(
-      CENTER - 25,
-      CENTER - 27,
-      6,
+      CENTER - 19,
+      CENTER - 20,
+      5,
       CENTER,
       CENTER,
-      BALL_RADIUS_PX + 4
+      BALL_RADIUS_PX + 3
     );
     sphereGrad.addColorStop(0, '#ffffff');
     sphereGrad.addColorStop(0.45, '#f9f6ee');
@@ -458,18 +445,18 @@ export class TipSelectorWidget {
 
     // Subtle specular highlight
     const specGrad = ctx.createRadialGradient(
-      CENTER - 28,
-      CENTER - 30,
+      CENTER - 21,
+      CENTER - 22,
       1,
-      CENTER - 28,
-      CENTER - 30,
-      24
+      CENTER - 21,
+      CENTER - 22,
+      18
     );
     specGrad.addColorStop(0, 'rgba(255, 255, 255, 0.72)');
     specGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
     ctx.fillStyle = specGrad;
     ctx.beginPath();
-    ctx.arc(CENTER - 28, CENTER - 30, 24, 0, Math.PI * 2);
+    ctx.arc(CENTER - 21, CENTER - 22, 18, 0, Math.PI * 2);
     ctx.fill();
 
     // Subtle edge margin ring (outside playable 0.85R sphere edge)
@@ -561,7 +548,7 @@ export class TipSelectorWidget {
 
     ctx.fillStyle = 'rgba(180, 83, 9, 0.88)';
     const safeLabelAngle = -Math.PI * 0.25;
-    const safeLabelR = Math.min(safeRadiusPx - 12, BALL_RADIUS_PX - 16);
+    const safeLabelR = Math.min(safeRadiusPx - 10, BALL_RADIUS_PX - 13);
     ctx.fillText(
       `${maxSafeRadius.toFixed(2)}R`,
       CENTER + Math.cos(safeLabelAngle) * safeLabelR,

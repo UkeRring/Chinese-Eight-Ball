@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_PHYSICS_CONFIG } from '../src/config/physicsConfig.js';
 import { CHINESE_8_BALL_TABLE } from '../src/config/tableConfig.js';
-import { createBall, createChinese8BallRack } from '../src/physics/engine.js';
+import {
+  BilliardPhysicsEngine,
+  createBall,
+  createChinese8BallRack,
+} from '../src/physics/engine.js';
 import {
   simulateShotTrajectoryPreview,
   type TrajectoryPoint,
@@ -281,5 +285,54 @@ describe('Real-Physics Spin Trajectory Predictor', () => {
     expect(preview.cuePath.points.length).toBeGreaterThan(5);
     expect(preview.targetPath).not.toBeNull();
     expect(preview.targetPath!.points.length).toBeGreaterThan(2);
+    // Default travel & bounce caps keep preview clean without 3-rail spiderwebs
+    expect(preview.cuePath.totalLength).toBeLessThanOrEqual(1.65 + 1e-6);
+    expect(preview.cuePath.cushionBounces).toBeLessThanOrEqual(1);
+    expect(preview.targetPath!.totalLength).toBeLessThanOrEqual(1.75 + 1e-6);
+    expect(preview.targetPath!.cushionBounces).toBeLessThanOrEqual(1);
+  });
+
+  it('matches live 480 Hz engine first ball-ball impact position within < 1.5 mm on a 0.80R English shot', () => {
+    const balls = [
+      createBall(0, 'cue', -0.55, 0, R),
+      createBall(1, 'solid', 0.35, 0.018, R),
+    ];
+
+    const strikeInput = {
+      aimAngle: 0,
+      cueSpeed: 3.6,
+      tipOffset: { a: 0.8, b: -0.1 },
+      elevationDeg: 8,
+      enforceConstraints: true,
+      allowMiscue: false,
+    };
+
+    const preview = simulateShotTrajectoryPreview(balls, strikeInput, table, config);
+    expect(preview.firstHitBallId).toBe(1);
+    expect(preview.firstHitGhostPos).not.toBeNull();
+
+    // Run identical shot in live 480 Hz engine and capture cue ball position at exact first ball-ball impact
+    const liveEngine = new BilliardPhysicsEngine(table, config);
+    liveEngine.setBalls(balls);
+    let liveFirstHitGhost: { x: number; y: number } | null = null;
+    liveEngine.setEventListener((event) => {
+      if (
+        liveFirstHitGhost === null &&
+        event.type === 'ball-ball' &&
+        (event.ballA === 0 || event.ballB === 0)
+      ) {
+        const cue = liveEngine.getCueBall()!;
+        liveFirstHitGhost = { x: cue.position.x, y: cue.position.y };
+      }
+    });
+    liveEngine.strikeCueBall(strikeInput);
+    liveEngine.simulateUntilRest(10);
+
+    expect(liveFirstHitGhost).not.toBeNull();
+    const posErrorMeters = Math.hypot(
+      preview.firstHitGhostPos!.x - liveFirstHitGhost!.x,
+      preview.firstHitGhostPos!.y - liveFirstHitGhost!.y
+    );
+    expect(posErrorMeters).toBeLessThan(0.0015);
   });
 });

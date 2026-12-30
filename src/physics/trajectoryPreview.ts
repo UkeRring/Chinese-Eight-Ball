@@ -46,13 +46,12 @@ export interface TrajectoryPreviewOptions {
   previewSubstepHz?: number;
 }
 
-const DEFAULT_MAX_SIM_TIME_SEC = 2.6;
-const DEFAULT_MAX_CUE_TRAVEL_METERS = 2.6;
-const DEFAULT_MAX_TARGET_TRAVEL_METERS = 2.6;
-const DEFAULT_MAX_CUE_BOUNCES = 2;
-const DEFAULT_MAX_TARGET_BOUNCES = 2;
+const DEFAULT_MAX_SIM_TIME_SEC = 2.2;
+const DEFAULT_MAX_CUE_TRAVEL_METERS = 1.65;
+const DEFAULT_MAX_TARGET_TRAVEL_METERS = 1.75;
+const DEFAULT_MAX_CUE_BOUNCES = 1;
+const DEFAULT_MAX_TARGET_BOUNCES = 1;
 const DEFAULT_SAMPLE_DT = 1 / 60;
-const DEFAULT_PREVIEW_SUBSTEP_HZ = 240;
 
 const MIN_POINT_SPACING_METERS = 0.008;
 const MIN_TURN_FLUSH_METERS = 0.001;
@@ -270,7 +269,7 @@ export function simulateShotTrajectoryPreview(
   const sampleDt = Math.max(1 / 1000, options.sampleDt ?? DEFAULT_SAMPLE_DT);
   const previewSubstepHz = Math.max(
     60,
-    options.previewSubstepHz ?? DEFAULT_PREVIEW_SUBSTEP_HZ
+    options.previewSubstepHz ?? config.substepFrequency
   );
 
   const engine = new BilliardPhysicsEngine(table, {

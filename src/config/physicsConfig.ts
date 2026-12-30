@@ -63,17 +63,17 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
 
   slidingFriction: 0.2,
   // Calibrated to Strachan 6811 wool cloth + WPA/CBSA standard (0.005-0.015 range):
-  // yields ~4.5 table lengths on a 75% firm stroke and ~5.5 table lengths at 100% max stroke
+  // with 1.27R cushion nose torque, yields ~4.8 lengths at 75%, ~5.2 at 90%, ~5.45 at 100%
   rollingResistance: 0.012,
   spinFriction: 0.044,
 
   ballBallRestitution: 0.94,
   ballBallFriction: 0.045,
 
-  // Steel-backed Chinese 8-Ball rail COR (WPA/Dr. Dave 0.60-0.90; ~0.79 for crisp tournament rails)
-  cushionRestitution: 0.79,
+  // Steel-backed Chinese 8-Ball rail contact COR at 1.27R nose height (post-roll rebound ~0.62)
+  cushionRestitution: 0.75,
   cushionFriction: 0.16,
-  cushionRollingSpinRetention: 0.35,
+  cushionRollingSpinRetention: 0.4,
 
   cueMass: 0.54,
   cueTipRestitution: 0.78,
@@ -91,7 +91,7 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
   swerveScale: 1.0,
 
   substepFrequency: 480,
-  maxToiIterationsPerSubstep: 16,
+  maxToiIterationsPerSubstep: 64,
   linearStopThreshold: 0.004,
   angularStopThreshold: 0.08,
   slipTransitionThreshold: 0.002,

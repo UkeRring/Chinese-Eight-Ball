@@ -136,8 +136,8 @@ interface AimModeSpec {
 
 const AIM_GUIDE_MODES: readonly AimModeSpec[] = [
   { mode: 'off', label: '关闭' },
-  { mode: 'standard', label: '标准长线' },
-  { mode: 'pro-tangent', label: '物理长轨迹' },
+  { mode: 'standard', label: '简洁瞄准' },
+  { mode: 'pro-tangent', label: '物理走线' },
 ];
 
 function setTextIfChanged(el: HTMLElement, text: string): void {
@@ -355,7 +355,7 @@ export class LabControlsPanel {
 
     const powerHint = document.createElement('p');
     powerHint.className = 'control-hint';
-    powerHint.textContent = '也可在台面左键向后拉杆蓄力，右键/Esc 取消';
+    powerHint.textContent = '单击台面锁定角度 → 调白球打点 → 右侧拉杆条下拉出杆';
 
     powerCard.append(powerHeader, powerSlider, strikeBtn, powerHint);
 

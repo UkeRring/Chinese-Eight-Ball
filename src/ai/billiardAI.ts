@@ -113,13 +113,17 @@ interface VerifiedShot {
   targetPocketId: PocketId | null;
   strategy: 'pot' | 'safety' | 'kick';
   score: number;
+  /** True when the verified un-noised shot satisfied all CBSA rules including post-contact cushion/pot */
+  fullyLegal?: boolean;
 }
 
-const AI_SIM_SUBSTEP_HZ = 240;
+const AI_COARSE_SIM_SUBSTEP_HZ = 240;
+const AI_EXACT_MIN_SUBSTEP_HZ = 480;
 const AI_SIM_MAX_DURATION_SEC = 12;
 const CLEARANCE_RADIUS_MULT = 1.95;
 const MIN_COS_CUT = 0.16;
 const PLACEMENT_MARGIN = 0.001;
+const POST_NOISE_RETRY_SCALES = [1.0, 0.5, 0.25, 0.125] as const;
 
 const POCKET_NAMES: Record<PocketId, string> = {
   'bottom-left': '左下底袋',
@@ -981,6 +985,48 @@ function didCommitKitchenFoul(
   return true;
 }
 
+function isSimulatedShotFoul(
+  log: ShotEventLog,
+  workBalls: readonly BallState[],
+  matchState: MatchStateSummary,
+  table: TableConfig,
+  legalIds: ReadonlySet<number>,
+  calledPocket: PocketId | undefined,
+  requirePostCushion: boolean
+): boolean {
+  if (log.miscue) {
+    return true;
+  }
+  if (log.pocketedBalls.some((p) => p.ballId === 0)) {
+    return true;
+  }
+  if (log.firstBallHitId === null || !legalIds.has(log.firstBallHitId)) {
+    return true;
+  }
+  if (didCommitKitchenFoul(log, workBalls, matchState, table)) {
+    return true;
+  }
+
+  const eightPocket = log.pocketedBalls.find((p) => p.ballId === 8);
+  if (eightPocket !== undefined) {
+    if (!matchState.requiresPocketCall) {
+      return true;
+    }
+    if (calledPocket !== undefined && eightPocket.pocketId !== calledPocket) {
+      return true;
+    }
+  }
+
+  if (requirePostCushion) {
+    const anyObjectOrEightPocketed = log.pocketedBalls.some((p) => p.ballId !== 0);
+    if (!anyObjectOrEightPocketed && log.cushionHitAfterContactBallIds.length === 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function verifyPotCandidates(
   candidates: readonly PotCandidate[],
   baseBalls: readonly BallState[],
@@ -989,15 +1035,53 @@ function verifyPotCandidates(
   geometry: TableGeometry,
   config: PhysicsConfig,
   profile: AIDifficultyProfile,
-  simEngine: BilliardPhysicsEngine
+  coarseSimEngine: BilliardPhysicsEngine,
+  exactSimEngine: BilliardPhysicsEngine
 ): VerifiedShot | null {
   const topCandidates = candidates.slice(0, profile.maxVerifiedCandidates);
   let bestVerified: VerifiedShot | null = null;
   let fullSpinUsedCount = 0;
-  const maxFullSpinCandidates = profile.usesPositionEvaluation ? 4 : 3;
+  let cleanCandidatesFound = 0;
+  const maxFullSpinCandidates = profile.usesPositionEvaluation ? 3 : 2;
+  const usesExactOnly =
+    coarseSimEngine === exactSimEngine ||
+    coarseSimEngine.config.substepFrequency >= exactSimEngine.config.substepFrequency;
 
   for (let i = 0; i < topCandidates.length; i += 1) {
     const cand = topCandidates[i];
+
+    // Optimistic upper-bound pruning: skip candidates that cannot beat bestVerified
+    // even with ideal next-ball position and zero jaw contact.
+    if (bestVerified !== null) {
+      const optimisticUpper =
+        100 +
+        cand.cosCut * 22 +
+        cand.entryCos * 12 -
+        (cand.aimDist + cand.potDist) * 4 +
+        (profile.usesPositionEvaluation ? 35 : 0) +
+        4;
+      if (bestVerified.score >= optimisticUpper) {
+        continue;
+      }
+
+      // Early short-circuit once an excellent confirmed pot is already secured
+      if (profile.id === 'easy') {
+        break;
+      }
+      if (
+        profile.id === 'medium' &&
+        (bestVerified.score >= 122 || (cleanCandidatesFound >= 2 && bestVerified.score >= 114))
+      ) {
+        break;
+      }
+      if (
+        profile.id === 'pro' &&
+        (bestVerified.score >= 146 || (cleanCandidatesFound >= 3 && bestVerified.score >= 132))
+      ) {
+        break;
+      }
+    }
+
     const workBalls = baseBalls.map(cloneBallState);
     const cueBall =
       cand.placement !== undefined
@@ -1008,11 +1092,8 @@ function verifyPotCandidates(
       continue;
     }
 
-    const runSim = (
-      rawAngle: number,
-      powerNorm: number,
-      reqTip: TipOffsetNormalized
-    ): {
+    type ResolvedSpin = ReturnType<typeof resolveSpinAndAimForConstraints>;
+    type SimOutcome = {
       aimAngle: number;
       tipOffset: TipOffsetNormalized;
       log: ShotEventLog;
@@ -1020,30 +1101,40 @@ function verifyPotCandidates(
       cleanPot: boolean;
       hitTargetFirst: boolean;
       scratched: boolean;
-    } | null => {
-      const resolved = resolveSpinAndAimForConstraints(
-        cueBall,
-        workBalls,
-        rawAngle,
-        reqTip,
-        table,
-        geometry,
-        config
-      );
+    };
+
+    const runSim = (
+      engine: BilliardPhysicsEngine,
+      rawAngle: number,
+      powerNorm: number,
+      reqTip: TipOffsetNormalized,
+      preResolved?: ResolvedSpin
+    ): SimOutcome | null => {
+      const resolved =
+        preResolved ??
+        resolveSpinAndAimForConstraints(
+          cueBall,
+          workBalls,
+          rawAngle,
+          reqTip,
+          table,
+          geometry,
+          config
+        );
       if (resolved.wouldMiscue) {
         return null;
       }
 
-      simEngine.setBalls(workBalls);
-      simEngine.strikeCueBall({
+      engine.setBalls(workBalls);
+      engine.strikeCueBall({
         aimAngle: resolved.aimAngle,
         cueSpeed: powerToCueSpeed(powerNorm, config),
         tipOffset: resolved.tipOffset,
         enforceConstraints: true,
-        allowMiscue: true,
+        allowMiscue: false,
       });
-      const log = simEngine.simulateUntilRest(AI_SIM_MAX_DURATION_SEC);
-      const afterBalls = simEngine.getBalls();
+      const log = engine.simulateUntilRest(AI_SIM_MAX_DURATION_SEC);
+      const afterBalls = engine.getBalls();
       const scratched = log.pocketedBalls.some((p) => p.ballId === 0);
       const earlyEight =
         cand.target.id !== 8 && log.pocketedBalls.some((p) => p.ballId === 8);
@@ -1071,10 +1162,15 @@ function verifyPotCandidates(
       };
     };
 
-    const scoreCleanResult = (
-      res: NonNullable<ReturnType<typeof runSim>>,
+    const evaluateResultMetrics = (
+      res: SimOutcome,
       powerNorm: number
-    ): VerifiedShot => {
+    ): {
+      shot: VerifiedShot;
+      targetHitJaw: boolean;
+      extraBallDelta: number;
+      positionBonus: number;
+    } => {
       const targetHitJaw = res.log.events.some(
         (ev) => ev.type === 'ball-jaw' && ev.ballId === cand.target.id
       );
@@ -1118,33 +1214,126 @@ function verifyPotCandidates(
         spinEffortPenalty;
 
       return {
-        placement: cand.placement ? { ...cand.placement } : undefined,
-        aimAngle: res.aimAngle,
-        powerNormalized: powerNorm,
-        tipOffset: { ...res.tipOffset },
-        targetBallId: cand.target.id,
-        targetPocketId: cand.pocket.id,
-        strategy: 'pot',
-        score,
+        shot: {
+          placement: cand.placement ? { ...cand.placement } : undefined,
+          aimAngle: res.aimAngle,
+          powerNormalized: powerNorm,
+          tipOffset: { ...res.tipOffset },
+          targetBallId: cand.target.id,
+          targetPocketId: cand.pocket.id,
+          strategy: 'pot',
+          score,
+          fullyLegal: true,
+        },
+        targetHitJaw,
+        extraBallDelta,
+        positionBonus,
       };
+    };
+
+    // Confirm a coarse clean pot at full gameplay substep frequency (>= 480 Hz)
+    const confirmOnExactEngine = (
+      rawAngle: number,
+      powerNorm: number,
+      reqTip: TipOffsetNormalized,
+      preResolved: ResolvedSpin,
+      coarseRes: SimOutcome
+    ): SimOutcome | null => {
+      if (usesExactOnly) {
+        return coarseRes;
+      }
+      return runSim(exactSimEngine, rawAngle, powerNorm, reqTip, preResolved);
     };
 
     // 1. Always simulate neutral/clamped base spin first
     let workingAimAngle = cand.aimAngle;
     const testedTips: TipOffsetNormalized[] = [];
+    let candConfirmedClean = false;
+    let baseHitJawOrOpp = false;
+    let basePositionBonus = 0;
+    let baseScratched = false;
+    let baseHitTargetFirst = false;
 
-    const baseRes = runSim(workingAimAngle, cand.powerNormalized, { a: 0, b: 0 });
-    if (baseRes !== null) {
-      testedTips.push(baseRes.tipOffset);
-      if (baseRes.cleanPot) {
-        const scored = scoreCleanResult(baseRes, cand.powerNormalized);
-        if (bestVerified === null || scored.score > bestVerified.score) {
-          bestVerified = scored;
+    const baseResolved = resolveSpinAndAimForConstraints(
+      cueBall,
+      workBalls,
+      workingAimAngle,
+      { a: 0, b: 0 },
+      table,
+      geometry,
+      config
+    );
+    const baseCoarse = runSim(
+      coarseSimEngine,
+      workingAimAngle,
+      cand.powerNormalized,
+      { a: 0, b: 0 },
+      baseResolved
+    );
+
+    if (baseCoarse !== null) {
+      testedTips.push(baseCoarse.tipOffset);
+      baseHitTargetFirst = baseCoarse.hitTargetFirst;
+      baseScratched = baseCoarse.scratched;
+
+      if (baseCoarse.cleanPot) {
+        const baseExact = confirmOnExactEngine(
+          workingAimAngle,
+          cand.powerNormalized,
+          { a: 0, b: 0 },
+          baseResolved,
+          baseCoarse
+        );
+        if (baseExact !== null && baseExact.cleanPot) {
+          const metrics = evaluateResultMetrics(baseExact, cand.powerNormalized);
+          candConfirmedClean = true;
+          baseHitJawOrOpp = metrics.targetHitJaw || metrics.extraBallDelta < 0;
+          basePositionBonus = metrics.positionBonus;
+          if (bestVerified === null || metrics.shot.score > bestVerified.score) {
+            bestVerified = metrics.shot;
+          }
+        } else if (baseExact !== null) {
+          baseScratched = baseScratched || baseExact.scratched;
+          // Thin jaw cut diverged between 240Hz and 480Hz: fine-tune directly on exact engine
+          if (baseExact.hitTargetFirst && !baseExact.scratched && profile.id !== 'easy') {
+            for (const deltaDeg of [-0.8, 0.8]) {
+              const adjPotAngle = cand.potDirAngle + degToRad(deltaDeg);
+              const refined = computeGhostBallWithCIT(
+                cueBall.position,
+                cand.target.position,
+                Math.cos(adjPotAngle),
+                Math.sin(adjPotAngle),
+                table.ballRadius,
+                config
+              );
+              if (refined === null) {
+                continue;
+              }
+              const refinedExact = runSim(
+                exactSimEngine,
+                refined.aimAngle,
+                cand.powerNormalized,
+                { a: 0, b: 0 }
+              );
+              if (refinedExact !== null && refinedExact.cleanPot) {
+                workingAimAngle = refined.aimAngle;
+                const metrics = evaluateResultMetrics(refinedExact, cand.powerNormalized);
+                candConfirmedClean = true;
+                baseHitJawOrOpp = metrics.targetHitJaw || metrics.extraBallDelta < 0;
+                basePositionBonus = metrics.positionBonus;
+                if (bestVerified === null || metrics.shot.score > bestVerified.score) {
+                  bestVerified = metrics.shot;
+                }
+                break;
+              }
+            }
+          }
         }
       } else if (
-        baseRes.hitTargetFirst &&
-        !baseRes.scratched &&
-        profile.id !== 'easy'
+        baseCoarse.hitTargetFirst &&
+        !baseCoarse.scratched &&
+        profile.id !== 'easy' &&
+        (bestVerified === null || bestVerified.score < 120)
       ) {
         // Subtle distance-independent ghost-normal fine-tune (+-1.2 deg on pocket aim)
         for (const deltaDeg of [-1.2, 1.2]) {
@@ -1160,33 +1349,65 @@ function verifyPotCandidates(
           if (refined === null) {
             continue;
           }
-          const refinedRes = runSim(refined.aimAngle, cand.powerNormalized, { a: 0, b: 0 });
-          if (refinedRes !== null && refinedRes.cleanPot) {
-            workingAimAngle = refined.aimAngle;
-            const scored = scoreCleanResult(refinedRes, cand.powerNormalized);
-            if (bestVerified === null || scored.score > bestVerified.score) {
-              bestVerified = scored;
+          const refinedResolved = resolveSpinAndAimForConstraints(
+            cueBall,
+            workBalls,
+            refined.aimAngle,
+            { a: 0, b: 0 },
+            table,
+            geometry,
+            config
+          );
+          const refinedCoarse = runSim(
+            coarseSimEngine,
+            refined.aimAngle,
+            cand.powerNormalized,
+            { a: 0, b: 0 },
+            refinedResolved
+          );
+          if (refinedCoarse !== null && refinedCoarse.cleanPot) {
+            const refinedExact = confirmOnExactEngine(
+              refined.aimAngle,
+              cand.powerNormalized,
+              { a: 0, b: 0 },
+              refinedResolved,
+              refinedCoarse
+            );
+            if (refinedExact !== null && refinedExact.cleanPot) {
+              workingAimAngle = refined.aimAngle;
+              const metrics = evaluateResultMetrics(refinedExact, cand.powerNormalized);
+              candConfirmedClean = true;
+              baseHitJawOrOpp = metrics.targetHitJaw || metrics.extraBallDelta < 0;
+              basePositionBonus = metrics.positionBonus;
+              if (bestVerified === null || metrics.shot.score > bestVerified.score) {
+                bestVerified = metrics.shot;
+              }
+              break;
             }
-            break;
           }
         }
       }
     }
 
-    // 2. Test spin control variants on promising candidates (potted or only scratched on base)
+    // 2. Test spin control variants selectively on promising candidates
+    const wantsSpinForCandidate = profile.usesPositionEvaluation
+      ? candConfirmedClean || (baseHitTargetFirst && baseScratched)
+      : (baseHitTargetFirst && baseScratched) || (candConfirmedClean && baseHitJawOrOpp);
+
     const shouldExploreSpins =
       profile.usesSpinControl &&
-      baseRes !== null &&
-      (baseRes.cleanPot || (baseRes.hitTargetFirst && baseRes.scratched)) &&
+      baseCoarse !== null &&
+      wantsSpinForCandidate &&
       fullSpinUsedCount < maxFullSpinCandidates;
 
     if (shouldExploreSpins) {
       fullSpinUsedCount += 1;
-      const variants = getSpinVariantsForProfile(
-        profile,
-        profile.usesPositionEvaluation && i < maxFullSpinCandidates
-      );
-      if (baseRes.scratched) {
+      const useFullSideSpinSet =
+        profile.usesPositionEvaluation &&
+        i < maxFullSpinCandidates &&
+        !(candConfirmedClean && basePositionBonus >= 28 && !baseHitJawOrOpp);
+      const variants = getSpinVariantsForProfile(profile, useFullSideSpinSet);
+      if (baseScratched) {
         variants.push({ a: 0, b: -0.55 });
       }
 
@@ -1201,6 +1422,9 @@ function verifyPotCandidates(
           geometry,
           config
         );
+        if (previewResolved.wouldMiscue) {
+          continue;
+        }
         const dupTip = testedTips.some(
           (t) =>
             Math.abs(t.a - previewResolved.tipOffset.a) < 0.03 &&
@@ -1211,20 +1435,47 @@ function verifyPotCandidates(
         }
 
         const spinPower =
-          baseRes.scratched && reqTip.b < -0.2
+          baseScratched && reqTip.b < -0.2
             ? Math.max(cand.powerNormalized, 0.38)
             : cand.powerNormalized;
-        const spinRes = runSim(workingAimAngle, spinPower, reqTip);
-        if (spinRes !== null) {
-          testedTips.push(spinRes.tipOffset);
-          if (spinRes.cleanPot) {
-            const scored = scoreCleanResult(spinRes, spinPower);
-            if (bestVerified === null || scored.score > bestVerified.score) {
-              bestVerified = scored;
+        const spinCoarse = runSim(
+          coarseSimEngine,
+          workingAimAngle,
+          spinPower,
+          reqTip,
+          previewResolved
+        );
+        if (spinCoarse !== null) {
+          testedTips.push(spinCoarse.tipOffset);
+          if (spinCoarse.cleanPot) {
+            const coarseMetrics = evaluateResultMetrics(spinCoarse, spinPower);
+            // Only spend an exact 480Hz confirmation sim if this spin variant can plausibly improve bestVerified
+            if (
+              bestVerified === null ||
+              coarseMetrics.shot.score > bestVerified.score - 2
+            ) {
+              const spinExact = confirmOnExactEngine(
+                workingAimAngle,
+                spinPower,
+                reqTip,
+                previewResolved,
+                spinCoarse
+              );
+              if (spinExact !== null && spinExact.cleanPot) {
+                candConfirmedClean = true;
+                const exactMetrics = evaluateResultMetrics(spinExact, spinPower);
+                if (bestVerified === null || exactMetrics.shot.score > bestVerified.score) {
+                  bestVerified = exactMetrics.shot;
+                }
+              }
             }
           }
         }
       }
+    }
+
+    if (candConfirmedClean) {
+      cleanCandidatesFound += 1;
     }
   }
 
@@ -1240,7 +1491,8 @@ function trySafetyShot(
   table: TableConfig,
   geometry: TableGeometry,
   config: PhysicsConfig,
-  simEngine: BilliardPhysicsEngine
+  coarseSimEngine: BilliardPhysicsEngine,
+  exactSimEngine: BilliardPhysicsEngine
 ): VerifiedShot | null {
   const R = table.ballRadius;
   const legalIds = new Set(legalTargets.map((b) => b.id));
@@ -1318,41 +1570,49 @@ function trySafetyShot(
     }
 
     sims += 1;
-    simEngine.setBalls(workBalls);
-    simEngine.strikeCueBall({
+    coarseSimEngine.setBalls(workBalls);
+    coarseSimEngine.strikeCueBall({
       aimAngle: resolved.aimAngle,
       cueSpeed: powerToCueSpeed(cand.power, config),
       tipOffset: resolved.tipOffset,
       enforceConstraints: true,
-      allowMiscue: true,
+      allowMiscue: false,
     });
-    const log = simEngine.simulateUntilRest(AI_SIM_MAX_DURATION_SEC);
+    const coarseLog = coarseSimEngine.simulateUntilRest(AI_SIM_MAX_DURATION_SEC);
 
-    if (log.miscue) {
+    if (
+      isSimulatedShotFoul(
+        coarseLog,
+        workBalls,
+        matchState,
+        table,
+        legalIds,
+        undefined,
+        true
+      )
+    ) {
       continue;
     }
-    if (log.firstBallHitId === null || !legalIds.has(log.firstBallHitId)) {
-      continue;
-    }
-    if (log.pocketedBalls.some((p) => p.ballId === 0)) {
-      continue;
-    }
-    if (didCommitKitchenFoul(log, workBalls, matchState, table)) {
+
+    // Confirm safety candidate on full-frequency exact engine
+    exactSimEngine.setBalls(workBalls);
+    exactSimEngine.strikeCueBall({
+      aimAngle: resolved.aimAngle,
+      cueSpeed: powerToCueSpeed(cand.power, config),
+      tipOffset: resolved.tipOffset,
+      enforceConstraints: true,
+      allowMiscue: false,
+    });
+    const log = exactSimEngine.simulateUntilRest(AI_SIM_MAX_DURATION_SEC);
+
+    if (
+      isSimulatedShotFoul(log, workBalls, matchState, table, legalIds, undefined, true)
+    ) {
       continue;
     }
 
     const eightPocket = log.pocketedBalls.find((p) => p.ballId === 8);
-    if (eightPocket !== undefined && !matchState.requiresPocketCall) {
-      continue;
-    }
-
-    const anyObjPocketed = log.pocketedBalls.some((p) => p.ballId !== 0);
-    const hasPostContactCushion = log.cushionHitAfterContactBallIds.length > 0;
-    if (!anyObjPocketed && !hasPostContactCushion) {
-      continue;
-    }
-
-    const afterBalls = simEngine.getBalls();
+    const afterBalls = exactSimEngine.getBalls();
     const afterCue = afterBalls.find((b) => b.id === 0);
     const afterTarget = afterBalls.find((b) => b.id === log.firstBallHitId);
 
@@ -1367,6 +1627,7 @@ function trySafetyShot(
         targetPocketId: eightPocket.pocketId,
         strategy: 'pot',
         score: 95,
+        fullyLegal: true,
       };
     }
 
@@ -1389,6 +1650,7 @@ function trySafetyShot(
         targetPocketId: null,
         strategy: 'safety',
         score,
+        fullyLegal: true,
       };
     }
   }
@@ -1405,7 +1667,8 @@ function tryOneCushionKickShot(
   table: TableConfig,
   geometry: TableGeometry,
   config: PhysicsConfig,
-  simEngine: BilliardPhysicsEngine
+  coarseSimEngine: BilliardPhysicsEngine,
+  exactSimEngine: BilliardPhysicsEngine
 ): VerifiedShot | null {
   const R = table.ballRadius;
   const halfL = table.length * 0.5;
@@ -1555,34 +1818,48 @@ function tryOneCushionKickShot(
     }
 
     sims += 1;
-    simEngine.setBalls(workBalls);
-    simEngine.strikeCueBall({
+    coarseSimEngine.setBalls(workBalls);
+    coarseSimEngine.strikeCueBall({
       aimAngle: resolved.aimAngle,
       cueSpeed: powerToCueSpeed(cand.power, config),
       tipOffset: resolved.tipOffset,
       enforceConstraints: true,
-      allowMiscue: true,
+      allowMiscue: false,
     });
-    const log = simEngine.simulateUntilRest(AI_SIM_MAX_DURATION_SEC);
+    const coarseLog = coarseSimEngine.simulateUntilRest(AI_SIM_MAX_DURATION_SEC);
 
-    if (log.miscue) {
+    if (
+      isSimulatedShotFoul(
+        coarseLog,
+        workBalls,
+        matchState,
+        table,
+        legalIds,
+        undefined,
+        false
+      )
+    ) {
       continue;
     }
-    if (log.firstBallHitId === null || !legalIds.has(log.firstBallHitId)) {
-      continue;
-    }
-    if (log.pocketedBalls.some((p) => p.ballId === 0)) {
-      continue;
-    }
-    if (didCommitKitchenFoul(log, workBalls, matchState, table)) {
+
+    // Confirm passing kick candidate at full gameplay substep frequency
+    exactSimEngine.setBalls(workBalls);
+    exactSimEngine.strikeCueBall({
+      aimAngle: resolved.aimAngle,
+      cueSpeed: powerToCueSpeed(cand.power, config),
+      tipOffset: resolved.tipOffset,
+      enforceConstraints: true,
+      allowMiscue: false,
+    });
+    const log = exactSimEngine.simulateUntilRest(AI_SIM_MAX_DURATION_SEC);
+
+    if (
+      isSimulatedShotFoul(log, workBalls, matchState, table, legalIds, undefined, false)
+    ) {
       continue;
     }
 
     const eightPocket = log.pocketedBalls.find((p) => p.ballId === 8);
-    if (eightPocket !== undefined && !matchState.requiresPocketCall) {
-      continue;
-    }
-
     const anyObjPocketed = log.pocketedBalls.some((p) => p.ballId !== 0);
     const hasPostCushion = log.cushionHitAfterContactBallIds.length > 0;
     const fullyLegal = anyObjPocketed || hasPostCushion;
@@ -1597,6 +1874,7 @@ function tryOneCushionKickShot(
         targetPocketId: eightPocket.pocketId,
         strategy: 'pot',
         score: 90,
+        fullyLegal: true,
       };
     }
 
@@ -1611,6 +1889,7 @@ function tryOneCushionKickShot(
         targetPocketId: null,
         strategy: 'kick',
         score,
+        fullyLegal,
       };
       if (fullyLegal) {
         break;
@@ -1653,6 +1932,8 @@ function finalizeDecision(
     targetBallId: number | null;
     targetPocketId: PocketId | null;
     strategy: AIDecision['strategy'];
+    verifiedSafe?: boolean;
+    requirePostCushion?: boolean;
   },
   balls: readonly BallState[],
   matchState: MatchStateSummary,
@@ -1660,47 +1941,124 @@ function finalizeDecision(
   geometry: TableGeometry,
   config: PhysicsConfig,
   profile: AIDifficultyProfile,
-  rng: () => number
+  rng: () => number,
+  exactSimEngine?: BilliardPhysicsEngine
 ): AIDecision {
-  const aimNoise = (rng() + rng() - 1) * degToRad(profile.aimNoiseDeg);
-  const powerNoise = (rng() + rng() - 1) * profile.powerNoise;
-
-  const finalAimAngle = wrapAngleRad(base.aimAngle + aimNoise);
   const minPower = base.strategy === 'break' ? 0.78 : 0.12;
-  const finalPower = clamp(base.powerNormalized + powerNoise, minPower, 0.98);
-  const finalCueSpeed = powerToCueSpeed(finalPower, config);
+  const baseTipOffset: TipOffsetNormalized = {
+    a: Number.isFinite(base.tipOffset.a) ? base.tipOffset.a : 0,
+    b: Number.isFinite(base.tipOffset.b) ? base.tipOffset.b : 0,
+  };
 
-  // Re-clamp tipOffset against exact final aimAngle and placement so AI never requests unplayable spin
+  // Prepare table snapshot once for tip clamping and post-noise foul verification
   const workBalls = balls.map(cloneBallState);
   const cueBall =
     base.placement !== undefined
       ? applyCuePlacement(workBalls, base.placement, table)
       : workBalls.find((b) => b.id === 0);
 
-  let finalTipOffset: TipOffsetNormalized = {
-    a: Number.isFinite(base.tipOffset.a) ? base.tipOffset.a : 0,
-    b: Number.isFinite(base.tipOffset.b) ? base.tipOffset.b : 0,
-  };
+  const calledPocket: PocketId | undefined = matchState.requiresPocketCall
+    ? base.targetPocketId ?? chooseFallbackPocketForEight(workBalls, geometry)
+    : undefined;
 
-  if (cueBall && !cueBall.pocketed) {
+  const clampTipForAngle = (
+    angle: number
+  ): { tipOffset: TipOffsetNormalized; wouldMiscue: boolean } => {
+    if (!cueBall || cueBall.pocketed) {
+      return { tipOffset: { ...baseTipOffset }, wouldMiscue: false };
+    }
     const constraints = evaluateCueConstraints(
       cueBall,
       workBalls,
-      finalAimAngle,
-      finalTipOffset,
+      angle,
+      baseTipOffset,
       table,
       geometry,
       config
     );
-    finalTipOffset = {
-      a: constraints.clampedTipOffset.a,
-      b: constraints.clampedTipOffset.b,
+    return {
+      tipOffset: {
+        a: constraints.clampedTipOffset.a,
+        b: constraints.clampedTipOffset.b,
+      },
+      wouldMiscue: constraints.wouldMiscue,
     };
+  };
+
+  const shouldGuardPostNoiseFouls =
+    Boolean(base.verifiedSafe) &&
+    exactSimEngine !== undefined &&
+    cueBall !== undefined &&
+    !cueBall.pocketed &&
+    (profile.aimNoiseDeg > 0 || profile.powerNoise > 0);
+
+  let finalAimAngle = wrapAngleRad(base.aimAngle);
+  let finalPower = clamp(base.powerNormalized, minPower, 0.98);
+  let finalTipOffset: TipOffsetNormalized = { ...baseTipOffset };
+
+  if (shouldGuardPostNoiseFouls && exactSimEngine) {
+    const legalIds = new Set(
+      getAllLegalTargetBalls(workBalls, matchState).map((b) => b.id)
+    );
+    const requirePostCushion = base.requirePostCushion ?? true;
+    let acceptedNoisy = false;
+
+    for (let attempt = 0; attempt < POST_NOISE_RETRY_SCALES.length; attempt += 1) {
+      const scale = POST_NOISE_RETRY_SCALES[attempt];
+      const aimNoise = (rng() + rng() - 1) * degToRad(profile.aimNoiseDeg) * scale;
+      const powerNoise = (rng() + rng() - 1) * profile.powerNoise * scale;
+
+      const candAimAngle = wrapAngleRad(base.aimAngle + aimNoise);
+      const candPower = clamp(base.powerNormalized + powerNoise, minPower, 0.98);
+      const clamped = clampTipForAngle(candAimAngle);
+      if (clamped.wouldMiscue) {
+        continue;
+      }
+
+      exactSimEngine.setBalls(workBalls);
+      exactSimEngine.strikeCueBall({
+        aimAngle: candAimAngle,
+        cueSpeed: powerToCueSpeed(candPower, config),
+        tipOffset: clamped.tipOffset,
+        enforceConstraints: true,
+        allowMiscue: false,
+      });
+      const log = exactSimEngine.simulateUntilRest(AI_SIM_MAX_DURATION_SEC);
+
+      if (
+        !isSimulatedShotFoul(
+          log,
+          workBalls,
+          matchState,
+          table,
+          legalIds,
+          calledPocket,
+          requirePostCushion
+        )
+      ) {
+        finalAimAngle = candAimAngle;
+        finalPower = candPower;
+        finalTipOffset = clamped.tipOffset;
+        acceptedNoisy = true;
+        break;
+      }
+    }
+
+    if (!acceptedNoisy) {
+      // Fall back to verified zero-noise shot so difficulty jitter never creates a dumb foul
+      finalAimAngle = wrapAngleRad(base.aimAngle);
+      finalPower = clamp(base.powerNormalized, minPower, 0.98);
+      finalTipOffset = clampTipForAngle(finalAimAngle).tipOffset;
+    }
+  } else {
+    const aimNoise = (rng() + rng() - 1) * degToRad(profile.aimNoiseDeg);
+    const powerNoise = (rng() + rng() - 1) * profile.powerNoise;
+    finalAimAngle = wrapAngleRad(base.aimAngle + aimNoise);
+    finalPower = clamp(base.powerNormalized + powerNoise, minPower, 0.98);
+    finalTipOffset = clampTipForAngle(finalAimAngle).tipOffset;
   }
 
-  const calledPocket: PocketId | undefined = matchState.requiresPocketCall
-    ? base.targetPocketId ?? chooseFallbackPocketForEight(workBalls, geometry)
-    : undefined;
+  const finalCueSpeed = powerToCueSpeed(finalPower, config);
 
   const decision: AIDecision = {
     aimAngle: finalAimAngle,
@@ -1836,10 +2194,19 @@ export function computeAIShot(
   }
 
   // Case 2: Playing phase (with or without Ball-in-Hand)
-  const simEngine = new BilliardPhysicsEngine(table, {
+  const exactSubstepHz = Math.max(config.substepFrequency, AI_EXACT_MIN_SUBSTEP_HZ);
+  const coarseSubstepHz = Math.min(exactSubstepHz, AI_COARSE_SIM_SUBSTEP_HZ);
+  const exactSimEngine = new BilliardPhysicsEngine(table, {
     ...config,
-    substepFrequency: AI_SIM_SUBSTEP_HZ,
+    substepFrequency: exactSubstepHz,
   });
+  const coarseSimEngine =
+    coarseSubstepHz < exactSubstepHz
+      ? new BilliardPhysicsEngine(table, {
+          ...config,
+          substepFrequency: coarseSubstepHz,
+        })
+      : exactSimEngine;
 
   const legalTargets = getLegalTargetBalls(clonedBalls, matchState, table);
   const isBallInHand = matchState.ballInHand !== 'none';
@@ -1902,7 +2269,8 @@ export function computeAIShot(
     geometry,
     config,
     profile,
-    simEngine
+    coarseSimEngine,
+    exactSimEngine
   );
 
   if (bestPot !== null) {
@@ -1915,6 +2283,8 @@ export function computeAIShot(
         targetBallId: bestPot.targetBallId,
         targetPocketId: bestPot.targetPocketId,
         strategy: bestPot.strategy,
+        verifiedSafe: true,
+        requirePostCushion: true,
       },
       balls,
       matchState,
@@ -1922,7 +2292,8 @@ export function computeAIShot(
       geometry,
       config,
       profile,
-      rng
+      rng,
+      exactSimEngine
     );
   }
 
@@ -1956,7 +2327,8 @@ export function computeAIShot(
     table,
     geometry,
     config,
-    simEngine
+    coarseSimEngine,
+    exactSimEngine
   );
 
   if (bestSafety !== null) {
@@ -1969,6 +2341,8 @@ export function computeAIShot(
         targetBallId: bestSafety.targetBallId,
         targetPocketId: bestSafety.targetPocketId,
         strategy: bestSafety.strategy,
+        verifiedSafe: true,
+        requirePostCushion: true,
       },
       balls,
       matchState,
@@ -1976,7 +2350,8 @@ export function computeAIShot(
       geometry,
       config,
       profile,
-      rng
+      rng,
+      exactSimEngine
     );
   }
 
@@ -1990,7 +2365,8 @@ export function computeAIShot(
     table,
     geometry,
     config,
-    simEngine
+    coarseSimEngine,
+    exactSimEngine
   );
 
   if (bestKick !== null) {
@@ -2003,6 +2379,8 @@ export function computeAIShot(
         targetBallId: bestKick.targetBallId,
         targetPocketId: bestKick.targetPocketId,
         strategy: bestKick.strategy,
+        verifiedSafe: true,
+        requirePostCushion: bestKick.fullyLegal ?? true,
       },
       balls,
       matchState,
@@ -2010,7 +2388,8 @@ export function computeAIShot(
       geometry,
       config,
       profile,
-      rng
+      rng,
+      exactSimEngine
     );
   }
 
@@ -2049,6 +2428,7 @@ export function computeAIShot(
       targetBallId: closestTarget?.id ?? null,
       targetPocketId: null,
       strategy: 'safety',
+      verifiedSafe: false,
     },
     balls,
     matchState,
@@ -2058,4 +2438,26 @@ export function computeAIShot(
     profile,
     rng
   );
+}
+
+/**
+ * Optional non-blocking wrapper around `computeAIShot` for UI callers wishing to
+ * yield a macrotask before running AI shot evaluation.
+ */
+export function computeAIShotAsync(
+  balls: readonly BallState[],
+  matchState: MatchStateSummary,
+  table: TableConfig,
+  geometry: TableGeometry,
+  config: PhysicsConfig,
+  difficulty: AIDifficulty,
+  rng: () => number = Math.random
+): Promise<AIDecision> {
+  return new Promise((resolve) => {
+    setTimeout(() => {
+      resolve(
+        computeAIShot(balls, matchState, table, geometry, config, difficulty, rng)
+      );
+    }, 0);
+  });
 }

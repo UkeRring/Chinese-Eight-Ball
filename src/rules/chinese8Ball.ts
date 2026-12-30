@@ -119,6 +119,7 @@ export class Chinese8BallRules implements RuleEngine {
   readonly tableConfig: TableConfig;
 
   private state: MatchStateSummary;
+  private breakScratchPending = false;
 
   constructor(tableConfig: TableConfig = CHINESE_8_BALL_TABLE) {
     this.tableConfig = tableConfig;
@@ -137,6 +138,7 @@ export class Chinese8BallRules implements RuleEngine {
     state: MatchStateSummary;
   } {
     const balls = this.createInitialRack(rng);
+    this.breakScratchPending = false;
     this.state = createInitialState(startingPlayer, summarizeRemaining(balls));
     return {
       balls,
@@ -286,24 +288,30 @@ export class Chinese8BallRules implements RuleEngine {
 
     switch (choice) {
       case 'accept': {
+        const grantKitchenBallInHand = this.breakScratchPending;
+        this.breakScratchPending = false;
         this.state.phase = 'playing';
         this.state.tableOpen = true;
-        this.state.ballInHand = 'none';
+        this.state.ballInHand = grantKitchenBallInHand ? 'behind-head-string' : 'none';
         this.state.requiresPocketCall = false;
         this.state.calledPocket = null;
         this.state.lastFoul = 'none';
         this.state.lastFoulDetail = null;
         this.state.breakEightWithFoul = false;
-        this.state.statusMessage = `玩家 ${this.state.currentPlayer} 选择接受球形，开始击球（开放球局）`;
+        this.state.statusMessage = grantKitchenBallInHand
+          ? `玩家 ${this.state.currentPlayer} 选择接受球形，获得开球线后自由球（开放球局）`
+          : `玩家 ${this.state.currentPlayer} 选择接受球形，开始击球（开放球局）`;
         return { action: 'continue', state: this.getState() };
       }
       case 'rerack-opponent': {
+        this.breakScratchPending = false;
         const breaker = this.state.currentPlayer;
         this.state = createInitialState(breaker, createFullRemainingSummary());
         this.state.statusMessage = `玩家 ${breaker} 选择由自己重新摆球开球：可在开球线后自由摆放白球`;
         return { action: 'rerack', state: this.getState() };
       }
       case 'rerack-self': {
+        this.breakScratchPending = false;
         const originalBreaker = opponent(this.state.currentPlayer);
         this.state = createInitialState(originalBreaker, createFullRemainingSummary());
         this.state.statusMessage = `重新摆球，由原开球方玩家 ${originalBreaker} 重新开球：可在开球线后自由摆放白球`;
@@ -322,6 +330,7 @@ export class Chinese8BallRules implements RuleEngine {
 
     switch (choice) {
       case 'spot-and-continue': {
+        this.breakScratchPending = false;
         const withFoul = this.state.breakEightWithFoul;
         this.state.phase = 'playing';
         this.state.tableOpen = true;
@@ -338,6 +347,7 @@ export class Chinese8BallRules implements RuleEngine {
         return { action: 'spot-eight', state: this.getState() };
       }
       case 'rerack': {
+        this.breakScratchPending = false;
         const breaker = this.state.currentPlayer;
         this.state = createInitialState(breaker, createFullRemainingSummary());
         this.state.statusMessage = `重新摆球，玩家 ${breaker} 开球：可在开球线后自由摆放白球`;
@@ -349,6 +359,7 @@ export class Chinese8BallRules implements RuleEngine {
   private evaluateBreakShot(shotLog: ShotEventLog): MatchStateSummary {
     const shooter = this.state.currentPlayer;
     const opp = opponent(shooter);
+    this.breakScratchPending = false;
 
     const cuePocketed = shotLog.pocketedBalls.some((p) => p.ballId === 0);
     const eightPocket = shotLog.pocketedBalls.find((p) => p.ballId === 8);
@@ -359,7 +370,11 @@ export class Chinese8BallRules implements RuleEngine {
     const distinctObjectCushionHits = new Set(
       shotLog.cushionHitBallIds.filter((id) => id !== 0)
     ).size;
-    const isValidBreak = objectPockets.length > 0 || distinctObjectCushionHits >= 4;
+    // Per CBSA rules, the 8-ball is an object ball on the break.
+    const isValidBreak =
+      objectPockets.length > 0 ||
+      eightPocket !== undefined ||
+      distinctObjectCushionHits >= 4;
 
     this.state.tableOpen = true;
     this.state.playerGroups = { 1: null, 2: null };
@@ -390,7 +405,26 @@ export class Chinese8BallRules implements RuleEngine {
       return this.getState();
     }
 
-    // Case A2: Cue ball scratched on break (no 8-ball pocketed)
+    // Case A2: Illegal break (no object ball pocketed and < 4 object balls hit cushions)
+    // Must be checked BEFORE break scratch so the opponent keeps their right to demand a re-rack.
+    // If cue ball also scratched, remember it so accepting the table awards behind-head-string BIH.
+    if (!isValidBreak) {
+      this.breakScratchPending = cuePocketed;
+      this.state.currentPlayer = opp;
+      this.state.phase = 'break-foul-choice';
+      this.state.ballInHand = 'none';
+      this.state.breakEightWithFoul = false;
+      this.state.lastFoul = 'illegal-break';
+      this.state.lastFoulDetail = cuePocketed
+        ? '开球犯规（无目标球进袋且触库球不足 4 颗）并白球洗袋：接受球形可获开球线后自由球，或选择重新开球'
+        : '开球犯规（无目标球进袋且触库球不足 4 颗）';
+      this.state.statusMessage = cuePocketed
+        ? `玩家 ${shooter} 开球违例并洗袋！请玩家 ${opp} 选择：接受球形（开球线后自由球）、自己重开或令对手重开`
+        : `玩家 ${shooter} 开球违例！请玩家 ${opp} 选择：接受球形、自己重开或令对手重开`;
+      return this.getState();
+    }
+
+    // Case A3: Cue ball scratched on a valid break (no 8-ball pocketed)
     if (cuePocketed) {
       this.state.currentPlayer = opp;
       this.state.phase = 'playing';
@@ -399,18 +433,6 @@ export class Chinese8BallRules implements RuleEngine {
       this.state.lastFoul = 'scratch';
       this.state.lastFoulDetail = '开球白球落袋（洗袋），对手获得开球线后自由球';
       this.state.statusMessage = `玩家 ${shooter} 开球洗袋！玩家 ${opp} 获得开球线后自由球（开放球局）`;
-      return this.getState();
-    }
-
-    // Case A3: Illegal break (no object pocketed and < 4 object balls hit cushions)
-    if (!isValidBreak) {
-      this.state.currentPlayer = opp;
-      this.state.phase = 'break-foul-choice';
-      this.state.ballInHand = 'none';
-      this.state.breakEightWithFoul = false;
-      this.state.lastFoul = 'illegal-break';
-      this.state.lastFoulDetail = '开球犯规（无目标球进袋且触库球不足 4 颗）';
-      this.state.statusMessage = `玩家 ${shooter} 开球违例！请玩家 ${opp} 选择：接受球形、自己重开或令对手重开`;
       return this.getState();
     }
 
@@ -519,6 +541,7 @@ export class Chinese8BallRules implements RuleEngine {
 
     this.state.turnCount += 1;
     this.state.breakEightWithFoul = false;
+    this.breakScratchPending = false;
 
     // 5. 8-ball pocketed during playing phase
     if (eightPocket !== undefined) {
@@ -563,6 +586,7 @@ export class Chinese8BallRules implements RuleEngine {
     this.state.calledPocket = null;
 
     let lockedGroupJustNow: TargetGroup | null = null;
+    let keptOpenDualGroupPocket = false;
 
     if (foulKind !== 'none') {
       this.state.currentPlayer = opp;
@@ -575,14 +599,25 @@ export class Chinese8BallRules implements RuleEngine {
 
       if (this.state.tableOpen) {
         if (objectPockets.length > 0) {
-          const assignedGroup = groupOfBallId(objectPockets[0].ballId);
-          if (assignedGroup !== null) {
+          const distinctGroups = new Set<TargetGroup>();
+          for (const pocketed of objectPockets) {
+            const g = groupOfBallId(pocketed.ballId);
+            if (g !== null) {
+              distinctGroups.add(g);
+            }
+          }
+          // Per CBSA rules, legally pocketing balls from BOTH groups on an open table
+          // keeps the table OPEN and the shooter continues.
+          if (distinctGroups.size === 1) {
+            const [assignedGroup] = distinctGroups;
             this.state.tableOpen = false;
             this.state.playerGroups = {
               1: shooter === 1 ? assignedGroup : oppositeGroup(assignedGroup),
               2: shooter === 2 ? assignedGroup : oppositeGroup(assignedGroup),
             };
             lockedGroupJustNow = assignedGroup;
+          } else if (distinctGroups.size > 1) {
+            keptOpenDualGroupPocket = true;
           }
           this.state.currentPlayer = shooter;
         } else {
@@ -619,6 +654,8 @@ export class Chinese8BallRules implements RuleEngine {
       this.state.statusMessage = `玩家 ${shooter} 锁定${groupLabel(lockedGroupJustNow)}并继续击球${
         this.state.requiresPocketCall ? '（已清台，请指定黑 8 袋口）' : ''
       }`;
+    } else if (keptOpenDualGroupPocket) {
+      this.state.statusMessage = `玩家 ${shooter} 同时打进全色与花色球，球局保持开放，玩家 ${shooter} 继续击球`;
     } else if (nextPlayer === shooter) {
       this.state.statusMessage = `玩家 ${shooter} 进球继续击球${
         this.state.requiresPocketCall ? '（已清台，请指定黑 8 袋口）' : ''

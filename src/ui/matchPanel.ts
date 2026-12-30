@@ -59,8 +59,8 @@ const POCKET_CALL_ORDER: readonly PocketId[] = [
 
 const AIM_GUIDE_MODES: ReadonlyArray<{ readonly mode: AimGuideMode; readonly label: string }> = [
   { mode: 'off', label: '关闭' },
-  { mode: 'standard', label: '标准长线' },
-  { mode: 'pro-tangent', label: '物理长轨迹' },
+  { mode: 'standard', label: '简洁瞄准' },
+  { mode: 'pro-tangent', label: '物理走线' },
 ];
 
 const AI_DIFFICULTY_ORDER: readonly AIDifficulty[] = ['easy', 'medium', 'pro'];
@@ -152,7 +152,10 @@ function ballGroupAttr(ballId: number): 'solid' | 'stripe' | 'eight' {
   return ballId >= 9 ? 'stripe' : 'solid';
 }
 
-function formatCenterStatus(state: MatchStateSummary): {
+function formatCenterStatus(
+  state: MatchStateSummary,
+  formatPlayerName: (player: PlayerId) => string
+): {
   text: string;
   tone: 'normal' | 'foul' | 'call' | 'decision' | 'gameover';
 } {
@@ -160,7 +163,7 @@ function formatCenterStatus(state: MatchStateSummary): {
 
   if (state.phase === 'game-over') {
     return {
-      text: state.winner !== null ? `🏆 玩家 ${state.winner} 获胜` : '本局结束',
+      text: state.winner !== null ? `🏆 ${formatPlayerName(state.winner)} 获胜` : '本局结束',
       tone: 'gameover',
     };
   }
@@ -712,7 +715,7 @@ export class MatchControlsPanel {
 
     const powerHint = document.createElement('p');
     powerHint.className = 'control-hint';
-    powerHint.textContent = '也可在台面左键向后拉杆蓄力，右键/Esc 取消';
+    powerHint.textContent = '推荐流程：单击台面锁定角度 → 白球选塞 → 球桌右侧拉杆条下拉松手出杆';
 
     powerCard.append(powerHeader, powerSlider, strikeBtn, powerHint);
 
@@ -839,7 +842,7 @@ export class MatchControlsPanel {
     const trailsCheckbox = document.createElement('input');
     trailsCheckbox.type = 'checkbox';
     trailsCheckbox.className = 'toggle-checkbox';
-    trailsCheckbox.checked = true;
+    trailsCheckbox.checked = false;
     const onTrailsChange = (): void => {
       this.callbacks.onToggleMatchTrails(trailsCheckbox.checked);
     };
@@ -848,7 +851,7 @@ export class MatchControlsPanel {
     this.matchTrailsCheckbox = trailsCheckbox;
     const trailsText = document.createElement('span');
     trailsText.className = 'toggle-text';
-    trailsText.textContent = '击球后保留白球/目标球实际轨迹';
+    trailsText.textContent = '保留上一杆淡色轨迹残影';
     trailsLabel.append(trailsCheckbox, trailsText);
 
     aimGroup.append(aimLabel, segControl, trailsLabel);
@@ -960,17 +963,17 @@ export class MatchControlsPanel {
 
     mounts.sidebarEl.append(
       statusCard,
-      powerCard,
       tipMountEl,
-      settingsCard,
-      rackCard
+      powerCard,
+      rackCard,
+      settingsCard
     );
     this.sidebarNodes.push(
       statusCard,
-      powerCard,
       tipMountEl,
-      settingsCard,
-      rackCard
+      powerCard,
+      rackCard,
+      settingsCard
     );
 
     // Apply clean initial UI state
@@ -986,9 +989,33 @@ export class MatchControlsPanel {
     this.opponentMode = mode;
     this.aiDifficulty = difficulty;
     this.syncOpponentUI();
-    this.updatePlayerBadge(1, this.matchState);
-    this.updatePlayerBadge(2, this.matchState);
-    this.updateStrikeButtonState();
+    this.updateMatchState(this.matchState);
+  }
+
+  private isAITurn(state: MatchStateSummary = this.matchState): boolean {
+    return (
+      this.opponentMode === 'pve' &&
+      state.currentPlayer === 2 &&
+      state.phase !== 'game-over'
+    );
+  }
+
+  private formatPlayerName(player: PlayerId, includeYou = false): string {
+    if (this.opponentMode === 'pve') {
+      if (player === 2) {
+        return AI_DIFFICULTY_PROFILES[this.aiDifficulty].label;
+      }
+      return includeYou ? '玩家 1 (你)' : '玩家 1';
+    }
+    return `玩家 ${player}`;
+  }
+
+  private localizeMessage(msg: string): string {
+    if (this.opponentMode !== 'pve') {
+      return msg;
+    }
+    const aiName = AI_DIFFICULTY_PROFILES[this.aiDifficulty].label;
+    return msg.replace(/玩家\s*2/g, aiName);
   }
 
   public setAIStatus(thinking: boolean, commentary: string | null): void {
@@ -1029,13 +1056,14 @@ export class MatchControlsPanel {
 
   public updateMatchState(state: MatchStateSummary): void {
     this.matchState = state;
+    const aiTurn = this.isAITurn(state);
 
     // 1. Update top-bar player badges
     this.updatePlayerBadge(1, state);
     this.updatePlayerBadge(2, state);
 
     // 2. Update top-bar center VS status chip
-    const centerStatus = formatCenterStatus(state);
+    const centerStatus = formatCenterStatus(state, (p) => this.formatPlayerName(p));
     setTextIfChanged(this.centerStatusChipEl, centerStatus.text);
     this.centerStatusChipEl.dataset.tone = centerStatus.tone;
 
@@ -1044,10 +1072,10 @@ export class MatchControlsPanel {
     const turnBadgeText =
       state.phase === 'game-over'
         ? '本局结束'
-        : `第 ${turn} 杆 · 玩家 ${state.currentPlayer}`;
+        : `第 ${turn} 杆 · ${this.formatPlayerName(state.currentPlayer)}`;
     setTextIfChanged(this.turnBadgeEl, turnBadgeText);
 
-    const statusMessage = state.statusMessage.trim() || '等待击球...';
+    const statusMessage = this.localizeMessage(state.statusMessage.trim() || '等待击球...');
     setTextIfChanged(this.statusMessageEl, statusMessage);
 
     // 4. Foul detail callout
@@ -1056,13 +1084,14 @@ export class MatchControlsPanel {
     if (hasFoul) {
       const foulTitleText = `犯规 · ${foulKindLabel(state.lastFoul)}`;
       setTextIfChanged(this.foulTitleEl, foulTitleText);
-      const detail = state.lastFoulDetail?.trim() ?? '';
+      const detail = this.localizeMessage(state.lastFoulDetail?.trim() ?? '');
       setTextIfChanged(this.foulDetailEl, detail);
       setVisible(this.foulDetailEl, detail.length > 0);
     }
 
-    // 5. Ball-in-hand hint
+    // 5. Ball-in-hand hint (hidden during AI turns)
     const showBih =
+      !aiTurn &&
       state.phase !== 'game-over' &&
       state.phase !== 'break-foul-choice' &&
       state.phase !== 'break-eight-choice' &&
@@ -1073,43 +1102,44 @@ export class MatchControlsPanel {
       const hintText =
         state.ballInHand === 'behind-head-string'
           ? '开球线后自由摆球：拖动白球摆放'
-          : '全场自由球：点击或拖动白球至任意位置';
+          : '全场自由球：拖动白球至台面任意空位摆放';
       setTextIfChanged(this.bihHintEl, hintText);
     }
 
-    // 6. Dynamic decision panels (strictly conditional on phase)
-    const showBreakFoul = state.phase === 'break-foul-choice';
+    // 6. Dynamic decision panels (strictly hidden during AI turns so human cannot steal AI choices!)
+    const showBreakFoul = state.phase === 'break-foul-choice' && !aiTurn;
     setVisible(this.breakFoulPanelEl, showBreakFoul);
     if (showBreakFoul) {
       setTextIfChanged(
         this.breakFoulPromptEl,
-        `玩家 ${state.currentPlayer} 请选择开球违例处理方式：`
+        `${this.formatPlayerName(state.currentPlayer)} 请选择开球违例处理方式：`
       );
     }
 
-    const showBreakEight = state.phase === 'break-eight-choice';
+    const showBreakEight = state.phase === 'break-eight-choice' && !aiTurn;
     setVisible(this.breakEightPanelEl, showBreakEight);
     if (showBreakEight) {
       const promptText = state.breakEightWithFoul
-        ? `开球违例且黑 8 落袋，玩家 ${state.currentPlayer} 请决定：`
-        : `开球打进黑 8，玩家 ${state.currentPlayer} 请选择：`;
+        ? `开球违例且黑 8 落袋，${this.formatPlayerName(state.currentPlayer)} 请决定：`
+        : `开球打进黑 8，${this.formatPlayerName(state.currentPlayer)} 请选择：`;
       setTextIfChanged(this.breakEightPromptEl, promptText);
     }
 
     const showGameOver = state.phase === 'game-over';
     setVisible(this.gameOverPanelEl, showGameOver);
     const winnerText =
-      state.winner === 2 && this.opponentMode === 'pve'
-        ? `🤖 ${AI_DIFFICULTY_PROFILES[this.aiDifficulty].label} 获胜！`
-        : state.winner !== null
-          ? `🏆 玩家 ${state.winner} 获胜！`
-          : '🏆 本局已结束！';
+      state.winner !== null
+        ? state.winner === 2 && this.opponentMode === 'pve'
+          ? `🤖 ${this.formatPlayerName(2)} 获胜！`
+          : `🏆 ${this.formatPlayerName(state.winner, true)} 获胜！`
+        : '🏆 本局已结束！';
     if (showGameOver) {
       setTextIfChanged(this.winnerBannerEl, winnerText);
     }
 
-    // 7. 8-Ball Pocket Call Picker (only during playing && requiresPocketCall)
-    const showPocketCall = state.phase === 'playing' && state.requiresPocketCall;
+    // 7. 8-Ball Pocket Call Picker (only during human playing && requiresPocketCall)
+    const showPocketCall =
+      !aiTurn && state.phase === 'playing' && state.requiresPocketCall;
     setVisible(this.pocketCallPanelEl, showPocketCall);
     if (showPocketCall) {
       const selectedLabel =
@@ -1325,13 +1355,13 @@ export class MatchControlsPanel {
 
     setTextIfChanged(
       this.solidOwnerEl,
-      solidOwner !== null ? `玩家 ${solidOwner}` : '开放'
+      solidOwner !== null ? this.formatPlayerName(solidOwner) : '开放'
     );
     this.solidOwnerEl.dataset.owner = solidOwner !== null ? String(solidOwner) : 'none';
 
     setTextIfChanged(
       this.stripeOwnerEl,
-      stripeOwner !== null ? `玩家 ${stripeOwner}` : '开放'
+      stripeOwner !== null ? this.formatPlayerName(stripeOwner) : '开放'
     );
     this.stripeOwnerEl.dataset.owner =
       stripeOwner !== null ? String(stripeOwner) : 'none';

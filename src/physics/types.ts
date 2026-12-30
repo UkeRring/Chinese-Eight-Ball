@@ -79,6 +79,15 @@ export interface RailBox {
   height: number;
 }
 
+export interface CushionBox {
+  id: CushionId;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  height: number;
+}
+
 export interface TableGeometry {
   halfLength: number;
   halfWidth: number;
@@ -86,6 +95,8 @@ export interface TableGeometry {
   jaws: JawArc[];
   pockets: PocketZone[];
   railBoxes: RailBox[];
+  /** Rubber cushion-nose obstruction boxes spanning each straight cushion outward by railNoseOverhang */
+  cushionBoxes: CushionBox[];
 }
 
 /**

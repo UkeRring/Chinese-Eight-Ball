@@ -15,17 +15,22 @@ const FALLBACK_RAY_LENGTH = 3.0;
 const TANGENT_EPS = 1e-4;
 
 const BALL_SEPARATION_MARGIN = 0.0005;
-const BALL_SEPARATION_MAX_ITERS = 10;
+const BALL_SEPARATION_MAX_ITERS = 16;
 
-const DRAG_PICK_RADIUS_MULT = 1.65;
+const DRAG_PICK_RADIUS_MULT = 1.75;
 const AIM_DEADZONE_METERS = 0.015;
 const SHIFT_MICRO_AIM_SENSITIVITY = 0.15;
 const FULL_POWER_PULL_METERS = 0.38;
 const MIN_STRIKE_POWER = 0.025;
+const CLICK_VS_DRAG_PX = 8;
 
-const WHEEL_STEP_NORMAL_DEG = 0.3;
-const WHEEL_STEP_FINE_DEG = 0.06;
-const KEY_STEP_NORMAL_DEG = 0.6;
+// Damped wheel/trackpad mapping (prevents jumpy 2-finger trackpad swipes)
+const WHEEL_DEG_PER_PX_NORMAL = 0.014;
+const WHEEL_DEG_PER_PX_FINE = 0.004;
+const WHEEL_MAX_STEP_DEG_NORMAL = 0.65;
+const WHEEL_MAX_STEP_DEG_FINE = 0.15;
+
+const KEY_STEP_NORMAL_DEG = 0.5;
 const KEY_STEP_FINE_DEG = 0.1;
 
 function wrapAngleRad(angle: number): number {
@@ -83,7 +88,6 @@ export function computeAimPreview(
     const ocX = px - other.position.x;
     const ocY = py - other.position.y;
     const bHalf = ocX * dx + ocY * dy;
-    // Strictly approaching along ray d iff (p_cue - p_other) · d < 0
     if (bHalf >= -APPROACH_EPS) {
       continue;
     }
@@ -92,14 +96,12 @@ export function computeAimPreview(
     let t: number;
 
     if (c <= TOUCH_EPS) {
-      // Already touching or slightly overlapping while strictly aiming into the ball
       t = 0;
     } else {
       const disc = bHalf * bHalf - c;
       if (disc < 0) {
         continue;
       }
-      // Numerically stable smaller positive root of t^2 + 2*bHalf*t + c = 0
       t = c / (-bHalf + Math.sqrt(disc));
     }
 
@@ -245,31 +247,51 @@ export function computeAimPreview(
   };
 }
 
+export interface BallClampBounds {
+  minX?: number;
+  maxX?: number;
+  minY?: number;
+  maxY?: number;
+}
+
 /**
- * Clamps a dragged ball position within the cushion playing bounds
- * `[-halfL + R, +halfL - R] x [-halfW + R, +halfW - R]` (allowing balls to sit
- * cleanly frozen to any cushion) and iteratively separates it from all other
- * active balls by at least `2 * R + 0.0005` m.
+ * Clamps a dragged ball position within the cushion playing bounds (and optional
+ * tighter region bounds such as `maxX = table.headStringX` for kitchen ball-in-hand)
+ * while iteratively separating it from all other active balls by at least
+ * `2 * R + 0.0005` m — guaranteed non-overlapping with zero sudden teleports.
  */
 export function clampBallPositionOnTable(
   x: number,
   y: number,
   movingBallId: number,
   balls: readonly BallState[],
-  table: TableConfig
+  table: TableConfig,
+  bounds?: BallClampBounds
 ): { x: number; y: number } {
   const halfL = table.length / 2;
   const halfW = table.width / 2;
   const radius = table.ballRadius;
 
-  const minX = -halfL + radius;
-  const maxX = halfL - radius;
-  const minY = -halfW + radius;
-  const maxY = halfW - radius;
+  const minX = Math.max(-halfL + radius, bounds?.minX ?? -Infinity);
+  const maxX = Math.min(halfL - radius, bounds?.maxX ?? Infinity);
+  const minY = Math.max(-halfW + radius, bounds?.minY ?? -Infinity);
+  const maxY = Math.min(halfW - radius, bounds?.maxY ?? Infinity);
   const minDist = 2 * radius + BALL_SEPARATION_MARGIN;
 
   let cx = clamp(x, minX, maxX);
   let cy = clamp(y, minY, maxY);
+
+  const hasOverlap = (px: number, py: number): boolean => {
+    for (const other of balls) {
+      if (other.id === movingBallId || other.pocketed) {
+        continue;
+      }
+      if (Math.hypot(px - other.position.x, py - other.position.y) < minDist - 1e-6) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   for (let iter = 0; iter < BALL_SEPARATION_MAX_ITERS; iter++) {
     let separated = false;
@@ -285,29 +307,62 @@ export function clampBallPositionOnTable(
 
       if (dist < minDist) {
         if (dist > 1e-9) {
-          const invDist = 1 / dist;
-          cx = other.position.x + dx * invDist * minDist;
-          cy = other.position.y + dy * invDist * minDist;
+          let ux = dx / dist;
+          let uy = dy / dist;
+          // If pushing outward would immediately slam into maxX (e.g. head-string boundary),
+          // bias smoothly laterally/leftward along the boundary rather than stalling.
+          if (other.position.x + ux * minDist > maxX && ux > 0.2) {
+            ux = -Math.abs(ux) * 0.5;
+            uy = uy >= 0 ? Math.max(0.5, uy) : Math.min(-0.5, uy);
+            const norm = Math.hypot(ux, uy) || 1;
+            ux /= norm;
+            uy /= norm;
+          }
+          cx = other.position.x + ux * minDist;
+          cy = other.position.y + uy * minDist;
         } else {
-          // Exact coincidence: push toward the table center (or +X at origin)
-          const toCenterLen = Math.hypot(other.position.x, other.position.y);
+          // Coincident: nudge cleanly inward toward the allowed zone center
+          const zoneCenterX = (minX + maxX) * 0.5;
+          const zoneCenterY = (minY + maxY) * 0.5;
+          const toCenterX = zoneCenterX - other.position.x;
+          const toCenterY = zoneCenterY - other.position.y;
+          const toCenterLen = Math.hypot(toCenterX, toCenterY);
           if (toCenterLen > 1e-6) {
-            cx = other.position.x - (other.position.x / toCenterLen) * minDist;
-            cy = other.position.y - (other.position.y / toCenterLen) * minDist;
+            cx = other.position.x + (toCenterX / toCenterLen) * minDist;
+            cy = other.position.y + (toCenterY / toCenterLen) * minDist;
           } else {
-            cx = other.position.x + minDist;
+            cx = clamp(other.position.x - minDist, minX, maxX);
             cy = other.position.y;
           }
         }
+        cx = clamp(cx, minX, maxX);
+        cy = clamp(cy, minY, maxY);
         separated = true;
       }
     }
 
-    cx = clamp(cx, minX, maxX);
-    cy = clamp(cy, minY, maxY);
-
     if (!separated) {
       break;
+    }
+  }
+
+  // Spiral local search fallback only if tightly wedged between boundary + multiple balls
+  if (hasOverlap(cx, cy)) {
+    const startX = cx;
+    const startY = cy;
+    outer: for (let ring = 1; ring <= 14; ring++) {
+      const r = ring * radius * 0.65;
+      const steps = 16;
+      for (let i = 0; i < steps; i++) {
+        const ang = (i / steps) * Math.PI * 2;
+        const candX = clamp(startX + Math.cos(ang) * r, minX, maxX);
+        const candY = clamp(startY + Math.sin(ang) * r, minY, maxY);
+        if (!hasOverlap(candX, candY)) {
+          cx = candX;
+          cy = candY;
+          break outer;
+        }
+      }
     }
   }
 
@@ -319,18 +374,25 @@ export interface TableInputCallbacks {
   getBalls: () => readonly BallState[];
   getAimAngle: () => number;
   canShoot: () => boolean;
+  /** Optional separation from canShoot: true when aiming is allowed even before striking (e.g. 8-ball pocket call) */
+  canAim?: () => boolean;
   isMoveBallsMode: () => boolean;
+  /** Tencent/8-Ball-Pool style aim lock state */
+  isAimLocked?: () => boolean;
+  onAimLockChange?: (locked: boolean) => void;
+  /** Legacy fallback: allow direct canvas pull-back charging (defaults to false when aim locking is enabled) */
+  allowCanvasDragCharge?: () => boolean;
   onAimAngleChange: (angleRad: number) => void;
   onChargeChange: (power: number, isCharging: boolean) => void;
   onStrike: (power: number) => void;
   onMoveBall: (ballId: number, x: number, y: number) => void;
   onDragBallStateChange: (ballId: number | null) => void;
   onCancelCharge: () => void;
-  /** Optional Phase 3 match hook: allow dragging the cue ball directly when ball-in-hand is active */
+  /** Optional match hook: allow dragging the cue ball directly when ball-in-hand is active */
   isCueBallInHand?: () => boolean;
-  /** Optional Phase 3 match hook: custom clamp for cue ball (e.g. behind head string on break) */
+  /** Optional match hook: custom clamp for cue ball (e.g. behind head string on break) */
   constrainCueBallPosition?: (x: number, y: number) => { x: number; y: number };
-  /** Optional Phase 3 match hook: returns geometry for pocket hit-testing during 8-ball pocket call */
+  /** Optional match hook: returns geometry for pocket hit-testing during 8-ball pocket call */
   getGeometry?: () => TableGeometry;
   isPocketCallActive?: () => boolean;
   onSelectPocket?: (pocketId: PocketId) => void;
@@ -346,9 +408,17 @@ export class TableInputController {
   private chargeStartWorld: { x: number; y: number } = { x: 0, y: 0 };
   private chargePower = 0;
 
+  // Click-to-lock & drag-to-nudge aim tracking
+  private isTablePointerDown = false;
+  private pointerDownClient: { x: number; y: number } = { x: 0, y: 0 };
+  private pointerDraggedBeyondClick = false;
+  private dragBaseAimAngle = 0;
+  private dragStartPointerAngle = 0;
+
   private draggingBallId: number | null = null;
   private activePointerId: number | null = null;
   private lastAimWorld: { x: number; y: number } | null = null;
+  private hoveringCueBallInHand = false;
   private altKeyHeld = false;
   private suppressContextMenuUntil = 0;
 
@@ -371,6 +441,8 @@ export class TableInputController {
     this.canvas.addEventListener('contextmenu', this.handleContextMenu);
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleWindowBlur);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
 
     this.updateCursor(false);
   }
@@ -390,14 +462,26 @@ export class TableInputController {
     this.canvas.removeEventListener('contextmenu', this.handleContextMenu);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('blur', this.handleWindowBlur);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
 
-    this.isCharging = false;
-    this.chargePower = 0;
-    this.draggingBallId = null;
-    this.activePointerId = null;
-    this.lastAimWorld = null;
-    this.altKeyHeld = false;
+    this.resetAllPointerStates(false);
     this.canvas.style.cursor = '';
+  }
+
+  private canAimNow(): boolean {
+    return this.callbacks.canAim ? this.callbacks.canAim() : this.callbacks.canShoot();
+  }
+
+  private isLockedNow(): boolean {
+    return this.callbacks.isAimLocked ? this.callbacks.isAimLocked() : false;
+  }
+
+  private usesAimLockFlow(): boolean {
+    if (this.callbacks.allowCanvasDragCharge) {
+      return !this.callbacks.allowCanvasDragCharge();
+    }
+    return typeof this.callbacks.onAimLockChange === 'function';
   }
 
   private eventToWorld(e: PointerEvent): { x: number; y: number } {
@@ -414,6 +498,17 @@ export class TableInputController {
       }
     }
     return null;
+  }
+
+  private isPointOnCueBall(wx: number, wy: number): boolean {
+    const cueBall = this.getCueBall();
+    if (!cueBall) {
+      return false;
+    }
+    return (
+      Math.hypot(wx - cueBall.position.x, wy - cueBall.position.y) <=
+      DRAG_PICK_RADIUS_MULT * this.table.ballRadius
+    );
   }
 
   private findNearestBall(wx: number, wy: number): BallState | null {
@@ -460,6 +555,35 @@ export class TableInputController {
     }
   }
 
+  private resetAllPointerStates(notifyCancel: boolean): void {
+    if (this.activePointerId !== null) {
+      this.safeReleasePointerCapture(this.activePointerId);
+    }
+    const wasCharging = this.isCharging;
+    const wasDragging = this.draggingBallId !== null;
+
+    this.isCharging = false;
+    this.chargePower = 0;
+    this.isTablePointerDown = false;
+    this.pointerDraggedBeyondClick = false;
+    this.draggingBallId = null;
+    this.activePointerId = null;
+    this.lastAimWorld = null;
+    this.hoveringCueBallInHand = false;
+    this.altKeyHeld = false;
+
+    if (wasCharging) {
+      this.callbacks.onChargeChange(0, false);
+      if (notifyCancel) {
+        this.callbacks.onCancelCharge();
+      }
+    }
+    if (wasDragging) {
+      this.callbacks.onDragBallStateChange(null);
+    }
+    this.updateCursor(false);
+  }
+
   private cancelCharge(): void {
     if (!this.isCharging) {
       return;
@@ -491,34 +615,45 @@ export class TableInputController {
   }
 
   private updateCursor(altKey: boolean): void {
-    if (this.draggingBallId !== null) {
+    if (this.draggingBallId !== null || this.isCharging) {
       this.canvas.style.cursor = 'grabbing';
       return;
     }
-    if (this.isCharging) {
-      this.canvas.style.cursor = 'grabbing';
-      return;
-    }
-    if (this.callbacks.isMoveBallsMode() || altKey) {
+    if (this.callbacks.isMoveBallsMode() || altKey || this.hoveringCueBallInHand) {
       this.canvas.style.cursor = 'grab';
       return;
     }
-    if (this.callbacks.canShoot()) {
-      this.canvas.style.cursor = 'crosshair';
+    if (this.canAimNow()) {
+      this.canvas.style.cursor = this.isLockedNow() ? 'pointer' : 'crosshair';
       return;
     }
     this.canvas.style.cursor = 'default';
   }
 
+  private readonly handleWindowBlur = (): void => {
+    this.resetAllPointerStates(true);
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (document.hidden) {
+      this.resetAllPointerStates(true);
+    }
+  };
+
   private readonly handlePointerDown = (e: PointerEvent): void => {
     this.altKeyHeld = e.altKey;
 
-    // Right-click while charging cancels cleanly and suppresses context menu
+    // Right-click cancels charge or unlocks locked aim cleanly
     if (e.button === 2) {
       if (this.isCharging) {
         e.preventDefault();
         this.suppressContextMenuUntil = performance.now() + 500;
         this.cancelCharge();
+      } else if (this.usesAimLockFlow() && this.isLockedNow()) {
+        e.preventDefault();
+        this.suppressContextMenuUntil = performance.now() + 500;
+        this.callbacks.onAimLockChange?.(false);
+        this.updateCursor(e.altKey);
       }
       return;
     }
@@ -527,13 +662,13 @@ export class TableInputController {
       return;
     }
 
-    if (this.draggingBallId !== null || this.isCharging) {
+    if (this.draggingBallId !== null || this.isCharging || this.isTablePointerDown) {
       return;
     }
 
     const world = this.eventToWorld(e);
 
-    // Phase 3: Direct pocket click during 8-ball pocket calling
+    // 1. Direct pocket click during 8-ball pocket calling
     if (this.callbacks.isPocketCallActive?.() && this.callbacks.getGeometry) {
       const geom = this.callbacks.getGeometry();
       for (const pocket of geom.pockets) {
@@ -541,7 +676,7 @@ export class TableInputController {
           world.x - pocket.center.x,
           world.y - pocket.center.y
         );
-        if (hitDist <= pocket.dropRadius * 1.7) {
+        if (hitDist <= pocket.dropRadius * 1.8) {
           e.preventDefault();
           this.callbacks.onSelectPocket?.(pocket.id);
           return;
@@ -549,8 +684,8 @@ export class TableInputController {
       }
     }
 
+    // 2. Sandbox free-drag ball placement
     const moveMode = this.callbacks.isMoveBallsMode() || e.altKey;
-
     if (moveMode) {
       const targetBall = this.findNearestBall(world.x, world.y);
       if (targetBall !== null) {
@@ -565,27 +700,48 @@ export class TableInputController {
       return;
     }
 
-    // Phase 3: Drag cue ball directly when ball-in-hand is active
-    if (this.callbacks.isCueBallInHand?.()) {
+    // 3. Ball-in-hand cue ball dragging
+    if (this.callbacks.isCueBallInHand?.() && this.isPointOnCueBall(world.x, world.y)) {
       const cueBall = this.getCueBall();
       if (cueBall !== null) {
-        const distToCue = Math.hypot(
-          world.x - cueBall.position.x,
-          world.y - cueBall.position.y
-        );
-        if (distToCue <= DRAG_PICK_RADIUS_MULT * this.table.ballRadius) {
-          e.preventDefault();
-          this.draggingBallId = cueBall.id;
-          this.activePointerId = e.pointerId;
-          this.lastAimWorld = null;
-          this.safeSetPointerCapture(e.pointerId);
-          this.callbacks.onDragBallStateChange(cueBall.id);
-          this.updateCursor(e.altKey);
-          return;
-        }
+        e.preventDefault();
+        this.draggingBallId = cueBall.id;
+        this.activePointerId = e.pointerId;
+        this.lastAimWorld = null;
+        this.safeSetPointerCapture(e.pointerId);
+        this.callbacks.onDragBallStateChange(cueBall.id);
+        this.updateCursor(e.altKey);
+        return;
       }
     }
 
+    // 4. Tencent-style Aim Lock / Drag-to-Nudge flow
+    if (this.usesAimLockFlow()) {
+      if (!this.canAimNow()) {
+        this.updateCursor(e.altKey);
+        return;
+      }
+      const cueBall = this.getCueBall();
+      if (cueBall === null) {
+        return;
+      }
+
+      e.preventDefault();
+      this.isTablePointerDown = true;
+      this.pointerDraggedBeyondClick = false;
+      this.pointerDownClient = { x: e.clientX, y: e.clientY };
+      this.dragBaseAimAngle = this.callbacks.getAimAngle();
+      this.dragStartPointerAngle = Math.atan2(
+        world.y - cueBall.position.y,
+        world.x - cueBall.position.x
+      );
+      this.activePointerId = e.pointerId;
+      this.safeSetPointerCapture(e.pointerId);
+      this.updateCursor(e.altKey);
+      return;
+    }
+
+    // 5. Legacy canvas pullback charging (only if aim-lock flow is explicitly disabled)
     if (!this.callbacks.canShoot()) {
       this.updateCursor(e.altKey);
       return;
@@ -611,29 +767,33 @@ export class TableInputController {
     this.altKeyHeld = e.altKey;
     const world = this.eventToWorld(e);
 
+    // 1. Active ball drag (sandbox or ball-in-hand)
     if (this.draggingBallId !== null) {
       if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
         return;
       }
-      let clamped = clampBallPositionOnTable(
-        world.x,
-        world.y,
-        this.draggingBallId,
-        this.callbacks.getBalls(),
-        this.table
-      );
+      let clamped: { x: number; y: number };
       if (
         this.draggingBallId === 0 &&
         this.callbacks.isCueBallInHand?.() &&
         this.callbacks.constrainCueBallPosition
       ) {
-        clamped = this.callbacks.constrainCueBallPosition(clamped.x, clamped.y);
+        clamped = this.callbacks.constrainCueBallPosition(world.x, world.y);
+      } else {
+        clamped = clampBallPositionOnTable(
+          world.x,
+          world.y,
+          this.draggingBallId,
+          this.callbacks.getBalls(),
+          this.table
+        );
       }
       this.callbacks.onMoveBall(this.draggingBallId, clamped.x, clamped.y);
       this.updateCursor(e.altKey);
       return;
     }
 
+    // 2. Active legacy canvas charging
     if (this.isCharging) {
       if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
         return;
@@ -653,10 +813,47 @@ export class TableInputController {
       return;
     }
 
+    // 3. Active click-or-drag on table in aim-lock flow
+    if (this.isTablePointerDown) {
+      if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
+        return;
+      }
+      const movePx = Math.hypot(
+        e.clientX - this.pointerDownClient.x,
+        e.clientY - this.pointerDownClient.y
+      );
+      if (movePx > CLICK_VS_DRAG_PX) {
+        this.pointerDraggedBeyondClick = true;
+      }
+      if (this.pointerDraggedBeyondClick && this.canAimNow()) {
+        const cueBall = this.getCueBall();
+        if (cueBall) {
+          const dx = world.x - cueBall.position.x;
+          const dy = world.y - cueBall.position.y;
+          if (Math.hypot(dx, dy) > AIM_DEADZONE_METERS) {
+            const curAngle = Math.atan2(dy, dx);
+            const sensitivity = e.shiftKey ? SHIFT_MICRO_AIM_SENSITIVITY : this.isLockedNow() ? 0.35 : 1.0;
+            const delta = wrapAngleRad(curAngle - this.dragStartPointerAngle);
+            const nextAngle = wrapAngleRad(this.dragBaseAimAngle + delta * sensitivity);
+            this.callbacks.onAimAngleChange(nextAngle);
+          }
+        }
+      }
+      this.updateCursor(e.altKey);
+      return;
+    }
+
+    // Update grab cursor when hovering over cue ball during ball-in-hand
+    this.hoveringCueBallInHand =
+      Boolean(this.callbacks.isCueBallInHand?.()) &&
+      this.isPointOnCueBall(world.x, world.y);
+
     this.updateCursor(e.altKey);
 
+    // 4. Hover-aim ONLY when unlocked and allowed to aim
     if (
-      !this.callbacks.canShoot() ||
+      !this.canAimNow() ||
+      this.isLockedNow() ||
       this.callbacks.isMoveBallsMode() ||
       e.altKey
     ) {
@@ -707,6 +904,25 @@ export class TableInputController {
       return;
     }
 
+    if (this.isTablePointerDown) {
+      if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
+        return;
+      }
+      const wasClick = !this.pointerDraggedBeyondClick;
+      this.safeReleasePointerCapture(e.pointerId);
+      this.isTablePointerDown = false;
+      this.pointerDraggedBeyondClick = false;
+      this.activePointerId = null;
+      this.lastAimWorld = null;
+
+      if (wasClick && this.canAimNow()) {
+        // Single click on table toggles aim lock!
+        this.callbacks.onAimLockChange?.(!this.isLockedNow());
+      }
+      this.updateCursor(e.altKey);
+      return;
+    }
+
     if (this.isCharging) {
       if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
         return;
@@ -747,6 +963,18 @@ export class TableInputController {
       return;
     }
 
+    if (this.isTablePointerDown) {
+      if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
+        return;
+      }
+      this.safeReleasePointerCapture(e.pointerId);
+      this.isTablePointerDown = false;
+      this.pointerDraggedBeyondClick = false;
+      this.activePointerId = null;
+      this.updateCursor(e.altKey);
+      return;
+    }
+
     if (this.isCharging) {
       if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
         return;
@@ -762,9 +990,11 @@ export class TableInputController {
 
   private readonly handlePointerLeave = (e: PointerEvent): void => {
     this.altKeyHeld = e.altKey;
-    if (!this.isCharging && this.draggingBallId === null) {
+    this.hoveringCueBallInHand = false;
+    if (!this.isCharging && this.draggingBallId === null && !this.isTablePointerDown) {
       this.lastAimWorld = null;
     }
+    this.updateCursor(e.altKey);
   };
 
   private readonly handleWheel = (e: WheelEvent): void => {
@@ -772,7 +1002,7 @@ export class TableInputController {
       this.isCharging ||
       this.draggingBallId !== null ||
       this.callbacks.isMoveBallsMode() ||
-      !this.callbacks.canShoot()
+      !this.canAimNow()
     ) {
       return;
     }
@@ -781,11 +1011,11 @@ export class TableInputController {
     }
 
     e.preventDefault();
-    const step = degToRad(
-      e.shiftKey ? WHEEL_STEP_FINE_DEG : WHEEL_STEP_NORMAL_DEG
-    );
-    const delta = e.deltaY > 0 ? -step : step;
-    const nextAngle = wrapAngleRad(this.callbacks.getAimAngle() + delta);
+    const rawPx = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+    const degPerPx = e.shiftKey ? WHEEL_DEG_PER_PX_FINE : WHEEL_DEG_PER_PX_NORMAL;
+    const maxStep = e.shiftKey ? WHEEL_MAX_STEP_DEG_FINE : WHEEL_MAX_STEP_DEG_NORMAL;
+    const deltaDeg = clamp(-rawPx * degPerPx, -maxStep, maxStep);
+    const nextAngle = wrapAngleRad(this.callbacks.getAimAngle() + degToRad(deltaDeg));
     this.callbacks.onAimAngleChange(nextAngle);
   };
 
@@ -807,16 +1037,31 @@ export class TableInputController {
       this.updateCursor(true);
     }
 
-    if (e.key === 'Escape' && this.isCharging) {
-      e.preventDefault();
-      this.cancelCharge();
-      return;
+    if (e.key === 'Escape') {
+      if (this.isCharging) {
+        e.preventDefault();
+        this.cancelCharge();
+        return;
+      }
+      if (this.usesAimLockFlow() && this.isLockedNow()) {
+        e.preventDefault();
+        this.callbacks.onAimLockChange?.(false);
+        this.updateCursor(e.altKey);
+        return;
+      }
     }
 
     if (
       isEditableElement(e.target) ||
       isEditableElement(document.activeElement)
     ) {
+      return;
+    }
+
+    if ((e.key === 'l' || e.key === 'L') && this.usesAimLockFlow() && this.canAimNow()) {
+      e.preventDefault();
+      this.callbacks.onAimLockChange?.(!this.isLockedNow());
+      this.updateCursor(e.altKey);
       return;
     }
 
@@ -828,7 +1073,7 @@ export class TableInputController {
       this.isCharging ||
       this.draggingBallId !== null ||
       this.callbacks.isMoveBallsMode() ||
-      !this.callbacks.canShoot()
+      !this.canAimNow()
     ) {
       return;
     }

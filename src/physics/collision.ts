@@ -295,15 +295,19 @@ export function resolveBallBallCollision(
 }
 
 /**
- * Resolve a ball-cushion or ball-jaw collision with normal restitution,
- * tangential spin-coupled Coulomb friction (Running/Check English), and
- * strictly-dissipative damping of the rolling spin component along the cushion face.
+ * Resolve a ball-cushion or ball-jaw collision with cushion nose-height rolling torque
+ * (at height z = cushionNoseHeight, eccentricity h = cushionNoseHeight - R),
+ * vertical contact spin damping, and tangential spin-coupled Coulomb friction (Running/Check English).
  *
  * Energy dissipation guarantee (with I = (2/5) m R^2 and orthonormal triad (n, t, z)):
- *   ΔKE = ΔKE_n + ΔKE_t + ΔKE_rollT <= 0:
- *     - Normal:       ΔKE_n     = -(1/2) m (1 - e^2) vN^2 <= 0              for e in [0, 1]
- *     - Tangential:   ΔKE_t     = -α(1 - α/2) (2/7) m vCpT^2 <= 0           for α = Jt / JtStick in [0, 1]
- *     - Rolling damp: ΔKE_rollT = -(1/2) I (1 - r^2) (omega · t)^2 <= 0     for r in [0, 1]
+ *   ΔKE = ΔKE_preClamp + ΔKE_normalNose + ΔKE_rollDamp + ΔKE_t <= 0:
+ *     - Pre-impact vertical slip clamp (extreme backspin only): shrinks |omega_t| -> <= 0
+ *     - Coupled nose-height normal impulse (K_n = 1 + 2.5 (h/R)^2):
+ *         ΔKE_normalNose = -(1/2) (m / K_n) (1 - e^2) vCpN^2 <= 0            for e in [0, 1]
+ *     - Post-impulse vertical contact damping:
+ *         ΔKE_rollDamp   = -(1/2) I (1 - r^2) omegaTRaw^2 <= 0               for r in [0, 1]
+ *     - Orthogonal tangential sidespin Coulomb friction:
+ *         ΔKE_t          = -α(1 - α/2) (2/7) m vCpT^2 <= 0                   for α in [0, 1]
  */
 export function resolveBallCushionCollision(
   ball: BallState,
@@ -311,7 +315,8 @@ export function resolveBallCushionCollision(
   penetration: number,
   mass: number,
   radius: number,
-  config: PhysicsConfig
+  config: PhysicsConfig,
+  cushionNoseHeight = 1.27 * radius
 ): { impactSpeed: number; contactPoint: Vec3 } | null {
   if (mass <= 0 || radius <= 0) {
     return null;
@@ -341,14 +346,57 @@ export function resolveBallCushionCollision(
     return null;
   }
 
+  const inertia = 0.4 * mass * radius * radius;
+  const keBefore =
+    0.5 * mass * (ball.velocity.x * ball.velocity.x + ball.velocity.y * ball.velocity.y) +
+    0.5 *
+      inertia *
+      (ball.angularVelocity.x * ball.angularVelocity.x +
+        ball.angularVelocity.y * ball.angularVelocity.y +
+        ball.angularVelocity.z * ball.angularVelocity.z);
+
   const restitution = clamp(config.cushionRestitution, 0, 1);
   const friction = Math.max(0, config.cushionFriction);
   const rollingRetention = clamp(config.cushionRollingSpinRetention, 0, 1);
 
-  // Normal impulse along +n (strictly positive)
-  const jn = -(1 + restitution) * mass * vN;
+  // Cushion nose eccentricity h = cushionNoseHeight - R above ball center.
+  // Cap effective nose lever only for very low COR so normal rebound stays strictly outward.
+  const hRaw = Math.max(0, cushionNoseHeight - radius);
+  const maxHEff = Math.min(
+    0.45 * radius,
+    radius * Math.sqrt(Math.max(0, 0.35 * restitution))
+  );
+  const hEff = Math.min(hRaw, maxHEff);
+  const hRatio = hEff / radius;
+  const kn = 1 + 2.5 * hRatio * hRatio;
+  const alpha = (1 + restitution) / kn;
 
-  // Contact point is at r_cp = -R * n; surface velocity along t is (v · t) - R * omega_z
+  const omegaN = ball.angularVelocity.x * nx + ball.angularVelocity.y * ny;
+  const omegaT = ball.angularVelocity.x * tx + ball.angularVelocity.y * ty;
+
+  // Symmetric compression/restitution vertical contact damping (rHalf^2 = rollingRetention):
+  // - Reduces to exact rollingRetention when hEff = 0.
+  // - During compression, vertical cushion friction damps incoming slip before nose impulse;
+  //   if extreme backspin (omegaT > 0) would still prevent outward separation, clamp omegaTIn.
+  const rHalf = Math.sqrt(rollingRetention);
+  let omegaTIn = rHalf * omegaT;
+  if (hEff > 1e-12 && omegaTIn > 0) {
+    const maxOmegaTIn = ((0.75 * Math.max(0, alpha - 1)) / (alpha * hEff)) * -vN;
+    if (omegaTIn > maxOmegaTIn) {
+      omegaTIn = maxOmegaTIn;
+    }
+  }
+
+  // Coupled rigid-body normal impulse at cushion nose height hEff (strictly positive)
+  const vCpN = vN + hEff * omegaTIn;
+  const jn = -(1 + restitution) * (mass / kn) * vCpN;
+
+  // Rolling torque around cushion tangent axis t: r_cp x (jn * n) = +hEff * jn * t
+  // followed by restitution-phase vertical contact damping (rHalf)
+  const omegaTRaw = omegaTIn + (hEff * jn) / inertia;
+  const omegaTOut = rHalf * omegaTRaw;
+
+  // Orthogonal tangential friction (Running / Check English) along t
   const vT = ball.velocity.x * tx + ball.velocity.y * ty;
   const vCpT = vT - radius * ball.angularVelocity.z;
   const jtStick = -(2 / 7) * mass * vCpT;
@@ -361,19 +409,32 @@ export function resolveBallCushionCollision(
   ball.velocity.y += (jn * ny + jt * ty) * invMass;
   ball.velocity.z = 0;
 
-  // Update vertical-axis sidespin: r_cp x (Jt t) = (-R n) x (Jt t) = -R Jt z_hat
+  // Update 3D angular velocity: rolling component along t + vertical sidespin along z
+  ball.angularVelocity.x = omegaN * nx + omegaTOut * tx;
+  ball.angularVelocity.y = omegaN * ny + omegaTOut * ty;
   ball.angularVelocity.z += -(5 / (2 * mass * radius)) * jt;
 
-  // Damp rolling spin component along t (omega · t) while leaving omega · n unchanged
-  const omegaT = ball.angularVelocity.x * tx + ball.angularVelocity.y * ty;
-  const deltaOmegaT = omegaT * (rollingRetention - 1);
-  ball.angularVelocity.x += deltaOmegaT * tx;
-  ball.angularVelocity.y += deltaOmegaT * ty;
+  // Numerical guard enforcing strict ΔKE <= 0 against floating-point rounding
+  const keAfter =
+    0.5 * mass * (ball.velocity.x * ball.velocity.x + ball.velocity.y * ball.velocity.y) +
+    0.5 *
+      inertia *
+      (ball.angularVelocity.x * ball.angularVelocity.x +
+        ball.angularVelocity.y * ball.angularVelocity.y +
+        ball.angularVelocity.z * ball.angularVelocity.z);
+  if (keAfter > keBefore && keAfter > 1e-18) {
+    const scale = Math.sqrt(keBefore / keAfter);
+    ball.velocity.x *= scale;
+    ball.velocity.y *= scale;
+    ball.angularVelocity.x *= scale;
+    ball.angularVelocity.y *= scale;
+    ball.angularVelocity.z *= scale;
+  }
 
   const contactPoint: Vec3 = {
     x: ball.position.x - radius * nx,
     y: ball.position.y - radius * ny,
-    z: ball.position.z,
+    z: ball.position.z + hEff,
   };
 
   return { impactSpeed: -vN, contactPoint };

@@ -1,6 +1,7 @@
 import type { TableConfig } from '../config/tableConfig.js';
 import { vec3 } from './math.js';
 import type {
+  CushionBox,
   CushionSegment,
   JawArc,
   PocketZone,
@@ -227,6 +228,25 @@ export function buildTableGeometry(table: TableConfig): TableGeometry {
     },
   ];
 
+  const cushionHeight = table.cushionNoseHeight;
+  const cushionBoxes: CushionBox[] = cushions.map((c) => {
+    const segMinX = Math.min(c.start.x, c.end.x);
+    const segMaxX = Math.max(c.start.x, c.end.x);
+    const segMinY = Math.min(c.start.y, c.end.y);
+    const segMaxY = Math.max(c.start.y, c.end.y);
+    const outX = -c.normal.x * overhang;
+    const outY = -c.normal.y * overhang;
+
+    return {
+      id: c.id,
+      minX: Math.min(segMinX, segMinX + outX),
+      maxX: Math.max(segMaxX, segMaxX + outX),
+      minY: Math.min(segMinY, segMinY + outY),
+      maxY: Math.max(segMaxY, segMaxY + outY),
+      height: cushionHeight,
+    };
+  });
+
   return {
     halfLength: halfL,
     halfWidth: halfW,
@@ -234,5 +254,6 @@ export function buildTableGeometry(table: TableConfig): TableGeometry {
     jaws,
     pockets,
     railBoxes,
+    cushionBoxes,
   };
 }

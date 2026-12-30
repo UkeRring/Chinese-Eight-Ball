@@ -32,6 +32,15 @@
           >
             提意见 ↗
           </a>
+          <button
+            id="global-audio-btn"
+            type="button"
+            class="action-btn action-btn-toggle global-audio-btn"
+            aria-pressed="false"
+            title="点击静音 / 开启音效（对局与实验室通用）"
+          >
+            🔊 音效
+          </button>
         </div>
 
         <nav class="mode-switcher" role="tablist" aria-label="游戏模式切换">
@@ -63,15 +72,20 @@
 
       <main class="app-main">
         <section class="table-stage" id="table-stage">
-          <canvas id="table-canvas" class="table-canvas" aria-label="2D 中式八球球桌"></canvas>
+          <div class="table-stage-body" id="table-stage-body">
+            <div class="table-canvas-wrap" id="table-canvas-wrap">
+              <canvas id="table-canvas" class="table-canvas" aria-label="2D 中式八球球桌"></canvas>
+            </div>
+            <div id="power-gauge-slot" class="power-gauge-slot"></div>
+          </div>
           <div id="stage-hints" class="stage-hints">
             <span><strong>鼠标</strong> 瞄准</span>
-            <span><strong>Shift / 滚轮 / ←→</strong> 微调角度</span>
-            <span><strong>左键向后拉</strong> 蓄力出杆</span>
-            <span><strong>右键 / Esc</strong> 取消</span>
+            <span><strong>单击台面 / L</strong> 锁定角度</span>
+            <span><strong>滚轮 / ←→</strong> 微调</span>
+            <span><strong>白球</strong> 选高低杆与左右塞</span>
+            <span><strong>右侧拉杆条</strong> 下拉松手出杆</span>
+            <span><strong>右键 / Esc</strong> 解锁或取消</span>
             <span><strong>拖动白球</strong> 自由球摆位</span>
-            <span><strong>点击袋口</strong> 黑 8 指袋</span>
-            <span><strong>Space</strong> 出杆</span>
           </div>
         </section>
 

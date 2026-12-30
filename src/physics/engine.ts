@@ -6,6 +6,7 @@ import {
   resolveBallBallCollision,
   resolveBallCushionCollision,
   resolveRestingOverlaps,
+  type ToiCandidate,
 } from './collision.js';
 import { computeCueStrike, evaluateCueConstraints } from './cuePhysics.js';
 import {
@@ -361,9 +362,164 @@ export class BilliardPhysicsEngine {
     this.shotMiscue = false;
   }
 
-  private stepSubstep(subDt: number): void {
+  private resolveToiCandidate(candidate: ToiCandidate): void {
     const R = this.table.ballRadius;
     const m = this.table.ballMass;
+
+    if (candidate.kind === 'ball-ball') {
+      const ballA = this.balls[candidate.indexA];
+      const ballB = this.balls[candidate.indexB];
+      if (!ballA.pocketed && !ballB.pocketed) {
+        const hit = resolveBallBallCollision(ballA, ballB, m, R, this.config);
+        if (hit) {
+          ballA.motionMode = classifyMotionMode(ballA, R, this.config);
+          ballB.motionMode = classifyMotionMode(ballB, R, this.config);
+          this.recordBallBallEvent(ballA.id, ballB.id, hit.impactSpeed, hit.contactPoint);
+        }
+      }
+      return;
+    }
+
+    if (candidate.kind === 'ball-cushion') {
+      const ball = this.balls[candidate.ballIndex];
+      if (!ball.pocketed) {
+        const cushion = candidate.cushion;
+        const dist = dotVec3(subVec3(ball.position, cushion.start), cushion.normal);
+        const penetration = Math.max(0, R - dist);
+        const hit = resolveBallCushionCollision(
+          ball,
+          cushion.normal,
+          penetration,
+          m,
+          R,
+          this.config,
+          this.table.cushionNoseHeight
+        );
+        if (hit) {
+          ball.motionMode = classifyMotionMode(ball, R, this.config);
+          this.recordCushionEvent(ball.id, cushion.id, hit.impactSpeed, hit.contactPoint);
+        }
+      }
+      return;
+    }
+
+    const ball = this.balls[candidate.ballIndex];
+    if (!ball.pocketed) {
+      const jaw = candidate.jaw;
+      const dp = subVec3(ball.position, jaw.center);
+      const dist = lengthXY(dp);
+      if (dist > 1e-9) {
+        const normal = vec3(dp.x / dist, dp.y / dist, 0);
+        const penetration = Math.max(0, R + jaw.radius - dist);
+        const hit = resolveBallCushionCollision(
+          ball,
+          normal,
+          penetration,
+          m,
+          R,
+          this.config,
+          this.table.cushionNoseHeight
+        );
+        if (hit) {
+          ball.motionMode = classifyMotionMode(ball, R, this.config);
+          this.recordJawEvent(ball.id, jaw.pocketId, hit.impactSpeed, hit.contactPoint);
+        }
+      }
+    }
+  }
+
+  /**
+   * Resolves any currently overlapping and closing contacts after a bounded fallback micro-slice,
+   * ensuring strict energy dissipation and zero tunneling even if TOI iterations saturate.
+   */
+  private resolveActiveClosingContacts(): void {
+    const R = this.table.ballRadius;
+    const m = this.table.ballMass;
+    const twoRSq = (2 * R + 1e-7) * (2 * R + 1e-7);
+    const nBalls = this.balls.length;
+
+    for (let i = 0; i < nBalls; i++) {
+      const ballA = this.balls[i];
+      if (ballA.pocketed) continue;
+
+      for (let j = i + 1; j < nBalls; j++) {
+        const ballB = this.balls[j];
+        if (ballB.pocketed) continue;
+        const dx = ballB.position.x - ballA.position.x;
+        const dy = ballB.position.y - ballA.position.y;
+        if (dx * dx + dy * dy <= twoRSq) {
+          const hit = resolveBallBallCollision(ballA, ballB, m, R, this.config);
+          if (hit) {
+            ballA.motionMode = classifyMotionMode(ballA, R, this.config);
+            ballB.motionMode = classifyMotionMode(ballB, R, this.config);
+            this.recordBallBallEvent(ballA.id, ballB.id, hit.impactSpeed, hit.contactPoint);
+          }
+        }
+      }
+    }
+
+    const cushions = this.geometry.cushions;
+    const jaws = this.geometry.jaws;
+    for (let i = 0; i < nBalls; i++) {
+      const ball = this.balls[i];
+      if (ball.pocketed) continue;
+
+      for (let cIdx = 0; cIdx < cushions.length; cIdx++) {
+        const cushion = cushions[cIdx];
+        const segX = cushion.end.x - cushion.start.x;
+        const segY = cushion.end.y - cushion.start.y;
+        const segLenSq = segX * segX + segY * segY;
+        if (segLenSq <= 1e-18) continue;
+        const proj =
+          (ball.position.x - cushion.start.x) * segX +
+          (ball.position.y - cushion.start.y) * segY;
+        if (proj < 0 || proj > segLenSq) continue;
+
+        const dist = dotVec3(subVec3(ball.position, cushion.start), cushion.normal);
+        if (dist <= R + 1e-7 && dist >= -R * 0.5) {
+          const hit = resolveBallCushionCollision(
+            ball,
+            cushion.normal,
+            Math.max(0, R - dist),
+            m,
+            R,
+            this.config,
+            this.table.cushionNoseHeight
+          );
+          if (hit) {
+            ball.motionMode = classifyMotionMode(ball, R, this.config);
+            this.recordCushionEvent(ball.id, cushion.id, hit.impactSpeed, hit.contactPoint);
+          }
+        }
+      }
+
+      for (let jIdx = 0; jIdx < jaws.length; jIdx++) {
+        const jaw = jaws[jIdx];
+        const dp = subVec3(ball.position, jaw.center);
+        const dist = lengthXY(dp);
+        const rSum = R + jaw.radius;
+        if (dist <= rSum + 1e-7 && dist > 1e-9) {
+          const normal = vec3(dp.x / dist, dp.y / dist, 0);
+          const hit = resolveBallCushionCollision(
+            ball,
+            normal,
+            Math.max(0, rSum - dist),
+            m,
+            R,
+            this.config,
+            this.table.cushionNoseHeight
+          );
+          if (hit) {
+            ball.motionMode = classifyMotionMode(ball, R, this.config);
+            this.recordJawEvent(ball.id, jaw.pocketId, hit.impactSpeed, hit.contactPoint);
+          }
+        }
+      }
+    }
+  }
+
+  private stepSubstep(subDt: number): void {
+    const R = this.table.ballRadius;
     let remDt = subDt;
     let iterations = 0;
 
@@ -383,53 +539,7 @@ export class BilliardPhysicsEngine {
         break;
       }
 
-      if (candidate.kind === 'ball-ball') {
-        const ballA = this.balls[candidate.indexA];
-        const ballB = this.balls[candidate.indexB];
-        if (!ballA.pocketed && !ballB.pocketed) {
-          const hit = resolveBallBallCollision(ballA, ballB, m, R, this.config);
-          if (hit) {
-            ballA.motionMode = classifyMotionMode(ballA, R, this.config);
-            ballB.motionMode = classifyMotionMode(ballB, R, this.config);
-            this.recordBallBallEvent(ballA.id, ballB.id, hit.impactSpeed, hit.contactPoint);
-          }
-        }
-      } else if (candidate.kind === 'ball-cushion') {
-        const ball = this.balls[candidate.ballIndex];
-        if (!ball.pocketed) {
-          const cushion = candidate.cushion;
-          const dist = dotVec3(subVec3(ball.position, cushion.start), cushion.normal);
-          const penetration = Math.max(0, R - dist);
-          const hit = resolveBallCushionCollision(
-            ball,
-            cushion.normal,
-            penetration,
-            m,
-            R,
-            this.config
-          );
-          if (hit) {
-            ball.motionMode = classifyMotionMode(ball, R, this.config);
-            this.recordCushionEvent(ball.id, cushion.id, hit.impactSpeed, hit.contactPoint);
-          }
-        }
-      } else {
-        const ball = this.balls[candidate.ballIndex];
-        if (!ball.pocketed) {
-          const jaw = candidate.jaw;
-          const dp = subVec3(ball.position, jaw.center);
-          const dist = lengthXY(dp);
-          if (dist > 1e-9) {
-            const normal = vec3(dp.x / dist, dp.y / dist, 0);
-            const penetration = Math.max(0, R + jaw.radius - dist);
-            const hit = resolveBallCushionCollision(ball, normal, penetration, m, R, this.config);
-            if (hit) {
-              ball.motionMode = classifyMotionMode(ball, R, this.config);
-              this.recordJawEvent(ball.id, jaw.pocketId, hit.impactSpeed, hit.contactPoint);
-            }
-          }
-        }
-      }
+      this.resolveToiCandidate(candidate);
 
       remDt -= advanceDt;
       if (advanceDt <= 1e-12 && iterations >= this.config.maxToiIterationsPerSubstep) {
@@ -437,7 +547,51 @@ export class BilliardPhysicsEngine {
       }
     }
 
-    if (remDt > 1e-12) {
+    // Safe fallback if TOI iterations saturated with non-trivial time left in this substep:
+    // never blindly advance across an uncollided full remDt when an imminent collision exists.
+    if (remDt > 1e-9) {
+      const pending = findEarliestCollision(this.balls, this.geometry, R, remDt);
+      if (!pending) {
+        this.advanceAllBalls(remDt);
+        this.elapsedTime += remDt;
+      } else {
+        let maxSpeed = 0;
+        for (const ball of this.balls) {
+          if (!ball.pocketed && ball.motionMode !== 'stationary') {
+            const sp = lengthXY(ball.velocity);
+            if (sp > maxSpeed) maxSpeed = sp;
+          }
+        }
+        const safeStepDist = Math.max(1e-4, 0.15 * R);
+        const slices = Math.max(
+          2,
+          Math.min(32, Math.ceil((maxSpeed * remDt) / safeStepDist))
+        );
+        const sliceDt = remDt / slices;
+
+        for (let s = 0; s < slices; s++) {
+          const sliceCand = findEarliestCollision(this.balls, this.geometry, R, sliceDt);
+          if (!sliceCand) {
+            this.advanceAllBalls(sliceDt);
+            this.elapsedTime += sliceDt;
+          } else {
+            const adv = Math.max(0, Math.min(sliceCand.toi, sliceDt));
+            if (adv > 0) {
+              this.advanceAllBalls(adv);
+              this.elapsedTime += adv;
+            }
+            this.resolveToiCandidate(sliceCand);
+            const tail = sliceDt - adv;
+            if (tail > 1e-12) {
+              this.advanceAllBalls(tail);
+              this.elapsedTime += tail;
+              this.resolveActiveClosingContacts();
+              resolveRestingOverlaps(this.balls, this.geometry, R, 2);
+            }
+          }
+        }
+      }
+    } else if (remDt > 1e-12) {
       this.advanceAllBalls(remDt);
       this.elapsedTime += remDt;
     }
