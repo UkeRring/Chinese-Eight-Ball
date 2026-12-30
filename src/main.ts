@@ -267,6 +267,11 @@ function bootstrap(): void {
   let lastPreviewComputeAt = 0;
   let viewport: TableViewport = computeTableViewport(900, 500, table, 32);
 
+  const fixedDt = 1 / 120;
+  let accumulator = 0;
+  let lastFrameTime = performance.now();
+  let lastTelemetryUpdate = 0;
+
   let rafId: number | null = null;
   let bannerTimeoutId: number | null = null;
 
@@ -1332,26 +1337,9 @@ function bootstrap(): void {
     scheduleFrame();
   };
 
-  const resizeObserver = new ResizeObserver(resizeCanvas);
-  resizeObserver.observe(canvasWrapEl);
-  resizeCanvas();
-
-  // Initialize Match Mode
-  syncGlobalAudioUi();
-  matchPanel.setOpponentConfig(opponentMode, aiDifficulty);
-  matchPanel.setShowTrails(matchShowTrails);
-  matchPanel.setAimGuideMode(aimGuideMode);
-  labPanel.setAimGuideMode(aimGuideMode);
-  startNewMatch();
-
   // =========================================================================
   // On-Demand 120Hz Physics & Dirty-Flagged Render Loop (Zero Idle Spin: P2-5)
   // =========================================================================
-  const fixedDt = 1 / 120;
-  let accumulator = 0;
-  let lastFrameTime = performance.now();
-  let lastTelemetryUpdate = 0;
-
   const tick = (now: number): void => {
     rafId = null;
     const frameDt = Math.min((now - lastFrameTime) / 1000, 0.05);
@@ -1577,6 +1565,18 @@ function bootstrap(): void {
       rafId = requestAnimationFrame(tick);
     }
   };
+
+  const resizeObserver = new ResizeObserver(resizeCanvas);
+  resizeObserver.observe(canvasWrapEl);
+  resizeCanvas();
+
+  // Initialize Match Mode cleanly after all controllers & tick() are ready
+  syncGlobalAudioUi();
+  matchPanel.setOpponentConfig(opponentMode, aiDifficulty);
+  matchPanel.setShowTrails(matchShowTrails);
+  matchPanel.setAimGuideMode(aimGuideMode);
+  labPanel.setAimGuideMode(aimGuideMode);
+  startNewMatch();
 
   (window as unknown as Record<string, unknown>).__billiardsApp = {
     get engine() {
