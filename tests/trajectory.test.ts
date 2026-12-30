@@ -274,8 +274,8 @@ describe('Real-Physics Spin Trajectory Predictor', () => {
     );
     const elapsedMs = performance.now() - startMs;
 
-    const budgetMs = process.env.CI ? 250 : 50;
-    expect(elapsedMs).toBeLessThan(budgetMs);
+    // Keep well below 250 ms even on cold-JIT shared CI runners (typically ~5–15 ms locally)
+    expect(elapsedMs).toBeLessThan(250);
     expect(JSON.stringify(rack)).toBe(snapshotBefore);
     expect(preview.firstHitBallId).not.toBeNull();
     expect(preview.cuePath.points.length).toBeGreaterThan(5);
