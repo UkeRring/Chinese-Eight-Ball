@@ -1,0 +1,36 @@
+name: 💡 玩法建议 / 手感调优想法
+description: 对台泥速度、库边弹性、AI 强度、操作体验或后续 3D/斯诺克提出建议
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎随便提想法！无论是手感微调、新功能点子还是 3D/斯诺克需求都非常欢迎。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 建议方向
+      options:
+        - 物理手感调校（台泥快慢、库边弹性、高低杆/左右塞幅度）
+        - 瞄准与出杆交互体验
+        - AI 对手难度与走位策略
+        - 3D 渲染模式 / 斯诺克规则建议
+        - 界面视觉与音效优化
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: 具体建议内容
+      description: 你希望怎么改，或者想增加什么功能？
+      placeholder: 例如：觉得库边弹性偏硬/偏软…… / 希望能增加……
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 补充说明或参考案例（选填）
+      placeholder: 可以贴其他台球游戏参考图或更细的想法
+    validations:
+      required: false

@@ -1,0 +1,46 @@
+name: 🐛 Bug / 物理手感异常反馈
+description: 反馈游戏 Bug、物理走线不自然、规则误判或界面显示问题
+title: "[反馈] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢试玩！把你遇到的问题简单写一下（欢迎直接粘贴截图或录屏），我会尽快查看修复。
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题类型
+      options:
+        - 物理手感 / 走线 / 加塞异常
+        - 中式八球规则判定异常
+        - AI 对手行为异常
+        - 界面布局 / 瞄准操作 / 音效问题
+        - 其他 Bug
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: 你是怎么玩的？
+      options:
+        - GitHub Pages 在线网页版
+        - 下载的单文件离线版 (.html)
+        - 本地运行源码 (npm run dev)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      description: 说一下当时发生了什么（比如用了高杆/低杆/加塞、多大力度、哪颗球出现异常）
+      placeholder: 例如：贴库打低杆时…… / 开球后……
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: 设备与浏览器（选填）
+      placeholder: 例如：Mac Chrome / Windows Edge / Safari
+    validations:
+      required: false

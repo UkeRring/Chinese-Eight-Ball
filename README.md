@@ -2,9 +2,20 @@
 
 一款采用 **3D 刚体物理内核 + 2D 上帝视角渲染 + 可插拔规则引擎** 架构的开源台球引擎。
 
+## 🎱 快速试玩与反馈（无需安装开发环境）
+
+- **🌐 在线直接玩（GitHub Pages）**：https://ukerring.github.io/Chinese-Eight-Ball/
+  打开浏览器即可直接体验中式八球人机对局 / 双人对战 / 物理实验室。
+- **📦 一键下载单文件离线版（GitHub Releases）**：https://github.com/UkeRring/Chinese-Eight-Ball/releases/latest
+  下载 `中式八球-单文件离线版.html`（约 200 KB）后，**在电脑浏览器中直接双击即可离线畅玩**，无需联网或安装 Node.js。
+- **💬 欢迎提意见 / 报 Bug（GitHub Issues）**：https://github.com/UkeRring/Chinese-Eight-Ball/issues/new/choose
+  玩完如果觉得手感、走线、AI 难度或规则有任何可以优化的地方，欢迎直接开一个 Issue 告诉我！
+
+---
+
 - **阶段路线**：先完成 2D 上帝视角中式八球完整可玩版本，验证物理与手感后，保留物理层与规则层不动，扩展 **Three.js 3D 渲染** 与 **斯诺克（Snooker）规则**。
 
-## 核心物理特性（Phase 1 已完成并通过 17 项物理单元测试）
+## 核心物理特性（57 项自动化单元测试全部通过）
 
 - **标准右手三维坐标系 & SI 国际单位**：`2.540 m × 1.270 m` 标准 9 英尺中式八球台面，`R = 28.575 mm`，`m = 0.170 kg`（同时预置标准 12 英尺 `SNOOKER_TABLE` 球桌配置）。
 - **中式八球圆弧袋角几何（Snooker-style Rounded Jaws）**：6 段库边与 12 个 C1 相切圆弧袋角（底袋 85 mm / 中袋 89 mm），精确还原袋口晃动与落袋判定。
@@ -69,9 +80,10 @@ tests/
 
 ```bash
 npm install
-npm test        # 运行全部自动化单元测试
-npm run dev     # 启动本地 Vite 开发服务（默认 http://localhost:5173）
-npm run build   # TypeScript 严格检查 + 生产构建
+npm test              # 运行全部 57 项自动化单元测试
+npm run dev           # 启动本地 Vite 开发服务（默认 http://localhost:5173）
+npm run build         # TypeScript 严格检查 + 生产构建（输出到 dist/）
+npm run build:standalone # 打包单个离线可双击游玩的 HTML 文件（dist/中式八球-单文件离线版.html）
 ```
 
 ## 开发进度

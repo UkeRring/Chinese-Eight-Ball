@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🎱 在线直接试玩（GitHub Pages）
+    url: https://ukerring.github.io/Chinese-Eight-Ball/
+    about: 免安装，打开浏览器即可直接玩中式八球
+  - name: 📦 下载单文件离线版（Releases）
+    url: https://github.com/UkeRring/Chinese-Eight-Ball/releases/latest
+    about: 下载单个 .html 文件，双击即可离线游玩
