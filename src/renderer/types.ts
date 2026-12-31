@@ -50,6 +50,19 @@ export interface AimPreview {
   cutAngleDeg: number | null;
 }
 
+export interface PocketDropEffect {
+  ballId: number;
+  group: BallState['group'];
+  pocketId: PocketId;
+  entrySpeed: number;
+  startX: number;
+  startY: number;
+  pocketX: number;
+  pocketY: number;
+  /** Normalized animation progress in [0, 1] over ~750 ms */
+  progress: number;
+}
+
 export interface TableRenderState {
   balls: readonly BallState[];
   aimAngle: number;
@@ -81,6 +94,8 @@ export interface TableRenderState {
   currentTrails: BallTrailMap;
   /** Optional previous shot trails kept for side-by-side comparison */
   comparisonTrails: BallTrailMap | null;
+  /** Active visual pocket-drop animations & pulse rings */
+  pocketEffects?: readonly PocketDropEffect[];
   /** Subtle flash message for miscue or shot notification */
   bannerText: string | null;
   /** Optional Phase 3 match overlay: highlights valid ball-in-hand placement zone */

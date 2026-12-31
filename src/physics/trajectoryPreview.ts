@@ -38,7 +38,11 @@ export interface ShotTrajectoryPreview {
 
 export interface TrajectoryPreviewOptions {
   maxSimTimeSec?: number;
+  /** Max pre-impact cue travel before hitting the first object ball (covers full 2.84m diagonal + kicks) */
+  maxCuePreImpactTravelMeters?: number;
+  /** Max cue travel AFTER hitting the first object ball (or total travel when hitting no ball) */
   maxCueTravelMeters?: number;
+  /** Max target ball travel (covers full-table long pots and 1-rail bank shots / 翻袋) */
   maxTargetTravelMeters?: number;
   maxCueBounces?: number;
   maxTargetBounces?: number;
@@ -46,9 +50,10 @@ export interface TrajectoryPreviewOptions {
   previewSubstepHz?: number;
 }
 
-const DEFAULT_MAX_SIM_TIME_SEC = 2.2;
+const DEFAULT_MAX_SIM_TIME_SEC = 6.0;
+const DEFAULT_MAX_CUE_PRE_IMPACT_TRAVEL_METERS = 3.8;
 const DEFAULT_MAX_CUE_TRAVEL_METERS = 1.65;
-const DEFAULT_MAX_TARGET_TRAVEL_METERS = 1.75;
+const DEFAULT_MAX_TARGET_TRAVEL_METERS = 3.6;
 const DEFAULT_MAX_CUE_BOUNCES = 1;
 const DEFAULT_MAX_TARGET_BOUNCES = 1;
 const DEFAULT_SAMPLE_DT = 1 / 60;
@@ -63,6 +68,7 @@ interface PathTracker {
   pocketed: boolean;
   pocketId: PocketId | null;
   cushionBounces: number;
+  jawTouches: number;
   totalLength: number;
   done: boolean;
   maxTravel: number;
@@ -95,6 +101,7 @@ function createPathTracker(
     pocketed: false,
     pocketId: null,
     cushionBounces: 0,
+    jawTouches: 0,
     totalLength: 0,
     done: maxTravel <= 0,
     maxTravel,
@@ -208,12 +215,25 @@ function finalizeTracker(tracker: PathTracker): PredictedBallPath {
   };
 }
 
-function handleBounceEvent(tracker: PathTracker, ball: BallState): void {
+function handleBounceEvent(
+  tracker: PathTracker,
+  ball: BallState,
+  isJaw: boolean
+): void {
   if (tracker.done) {
     return;
   }
   recordPoint(tracker, ball.position.x, ball.position.y, ball.motionMode, true);
   if (tracker.done) {
+    return;
+  }
+  // Rounded Chinese 8-Ball pocket jaws often brush a ball right before it drops into the pocket;
+  // allow up to 3 jaw touches without cutting off pocket-drop prediction prematurely!
+  if (isJaw) {
+    tracker.jawTouches += 1;
+    if (tracker.jawTouches > 3) {
+      tracker.done = true;
+    }
     return;
   }
   if (tracker.cushionBounces >= tracker.maxBounces) {
@@ -250,9 +270,13 @@ export function simulateShotTrajectoryPreview(
   options: TrajectoryPreviewOptions = {}
 ): ShotTrajectoryPreview {
   const maxSimTimeSec = Math.max(0, options.maxSimTimeSec ?? DEFAULT_MAX_SIM_TIME_SEC);
-  const maxCueTravelMeters = Math.max(
+  const maxCuePostImpactTravel = Math.max(
     0,
     options.maxCueTravelMeters ?? DEFAULT_MAX_CUE_TRAVEL_METERS
+  );
+  const maxCuePreImpactTravel = Math.max(
+    maxCuePostImpactTravel,
+    options.maxCuePreImpactTravelMeters ?? DEFAULT_MAX_CUE_PRE_IMPACT_TRAVEL_METERS
   );
   const maxTargetTravelMeters = Math.max(
     0,
@@ -315,12 +339,13 @@ export function simulateShotTrajectoryPreview(
     allowMiscue: false,
   });
 
+  // Start with generous pre-impact travel cap so full-table long shots (> 2.5m) ALWAYS reach the target ball!
   const cueTracker = createPathTracker(
     0,
     initialCue.position.x,
     initialCue.position.y,
     initialCue.motionMode,
-    maxCueTravelMeters,
+    maxCuePreImpactTravel,
     maxCueBounces
   );
   if (isBallStopped(initialCue)) {
@@ -343,6 +368,12 @@ export function simulateShotTrajectoryPreview(
           state.targetImpactPos = cloneVec3(target.position);
 
           recordPoint(cueTracker, cue.position.x, cue.position.y, cue.motionMode, true);
+          // Now switch cueTracker to the clean post-impact travel cap so post-impact spin curves stay tidy
+          cueTracker.maxTravel = cueTracker.totalLength + maxCuePostImpactTravel;
+          cueTracker.cushionBounces = 0;
+          if (maxCuePostImpactTravel <= 0) {
+            cueTracker.done = true;
+          }
 
           const tracker = createPathTracker(
             targetId,
@@ -387,15 +418,24 @@ export function simulateShotTrajectoryPreview(
     }
 
     if (event.type === 'ball-cushion' || event.type === 'ball-jaw') {
+      const isJaw = event.type === 'ball-jaw';
       if (event.ballId === 0) {
         const cue = engine.getBallById(0);
         if (cue) {
-          handleBounceEvent(cueTracker, cue);
+          handleBounceEvent(cueTracker, cue, isJaw);
+          // If the cue ball bounced off a rail without hitting an object ball yet (kick/cushion-first),
+          // cap its post-bounce travel cleanly while still letting it reach near targets cleanly.
+          if (!isJaw && state.firstHitBallId === null && !cueTracker.done) {
+            cueTracker.maxTravel = Math.min(
+              cueTracker.maxTravel,
+              cueTracker.totalLength + Math.max(maxCuePostImpactTravel, 2.2)
+            );
+          }
         }
       } else if (state.targetTracker && event.ballId === state.targetTracker.ballId) {
         const target = engine.getBallById(state.targetTracker.ballId);
         if (target) {
-          handleBounceEvent(state.targetTracker, target);
+          handleBounceEvent(state.targetTracker, target, isJaw);
         }
       }
       return;

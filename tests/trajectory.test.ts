@@ -285,11 +285,117 @@ describe('Real-Physics Spin Trajectory Predictor', () => {
     expect(preview.cuePath.points.length).toBeGreaterThan(5);
     expect(preview.targetPath).not.toBeNull();
     expect(preview.targetPath!.points.length).toBeGreaterThan(2);
-    // Default travel & bounce caps keep preview clean without 3-rail spiderwebs
-    expect(preview.cuePath.totalLength).toBeLessThanOrEqual(1.65 + 1e-6);
+    // Default post-impact & bounce caps keep preview clean while allowing full-table long & bank shots
     expect(preview.cuePath.cushionBounces).toBeLessThanOrEqual(1);
-    expect(preview.targetPath!.totalLength).toBeLessThanOrEqual(1.75 + 1e-6);
+    expect(preview.targetPath!.totalLength).toBeLessThanOrEqual(3.6 + 1e-6);
     expect(preview.targetPath!.cushionBounces).toBeLessThanOrEqual(1);
+  });
+
+  it('reaches distant target balls over > 2.1 m full-table shots without cutting off mid-air', () => {
+    const balls = [
+      createBall(0, 'cue', -1.08, -0.35, R),
+      createBall(1, 'solid', 0.92, 0.35, R),
+    ];
+    const aimAngle = Math.atan2(0.35 - -0.35, 0.92 - -1.08);
+    const distBefore = Math.hypot(0.92 - -1.08, 0.35 - -0.35);
+    expect(distBefore).toBeGreaterThan(2.1);
+
+    const preview = simulateShotTrajectoryPreview(
+      balls,
+      {
+        aimAngle,
+        cueSpeed: 5.0,
+        tipOffset: { a: 0, b: 0 },
+      },
+      table,
+      config
+    );
+
+    expect(preview.firstHitBallId).toBe(1);
+    expect(preview.firstHitGhostPos).not.toBeNull();
+    expect(preview.targetPath).not.toBeNull();
+    expect(preview.targetPath!.points.length).toBeGreaterThan(2);
+  });
+
+  it('predicts cross-table 1-rail bank shots (翻袋) over > 1.9 m all the way into the opposite pocket', () => {
+    // Bank object ball from (-0.36, -0.18) off the flat top-left cushion into bottom-mid pocket (0, -halfW).
+    const halfW = table.width / 2;
+    const bounceY = halfW - R;
+    const obX = -0.36;
+    const obY = -0.18;
+
+    let bankedPreview: ReturnType<typeof simulateShotTrajectoryPreview> | null = null;
+    for (let bx = -0.28; bx <= -0.10; bx += 0.005) {
+      const aimAngle = Math.atan2(bounceY - obY, bx - obX);
+      const dirX = Math.cos(aimAngle);
+      const dirY = Math.sin(aimAngle);
+      const balls = [
+        createBall(0, 'cue', obX - 0.32 * dirX, obY - 0.32 * dirY, R),
+        createBall(2, 'solid', obX, obY, R),
+      ];
+      const preview = simulateShotTrajectoryPreview(
+        balls,
+        { aimAngle, cueSpeed: 5.5, tipOffset: { a: 0, b: 0 } },
+        table,
+        config
+      );
+      if (
+        preview.firstHitBallId === 2 &&
+        preview.targetPath?.pocketed &&
+        preview.targetPath.pocketId === 'bottom-mid' &&
+        preview.targetPath.cushionBounces === 1
+      ) {
+        bankedPreview = preview;
+        break;
+      }
+    }
+
+    expect(bankedPreview).not.toBeNull();
+    expect(bankedPreview!.targetPath!.cushionBounces).toBe(1);
+    expect(bankedPreview!.targetPath!.pocketed).toBe(true);
+    expect(bankedPreview!.targetPath!.pocketId).toBe('bottom-mid');
+    expect(bankedPreview!.targetPath!.totalLength).toBeGreaterThan(1.9);
+  });
+
+  it('pure follow and draw (a = 0) hit the exact same firstHitGhostPos with zero lateral deviation', () => {
+    const balls = [
+      createBall(0, 'cue', -0.6, 0, R),
+      createBall(3, 'solid', 0.4, 0.025, R),
+    ];
+
+    const center = simulateShotTrajectoryPreview(
+      balls,
+      { aimAngle: 0, cueSpeed: 4.5, tipOffset: { a: 0, b: 0 } },
+      table,
+      config
+    );
+    const follow = simulateShotTrajectoryPreview(
+      balls,
+      { aimAngle: 0, cueSpeed: 4.5, tipOffset: { a: 0, b: 0.75 } },
+      table,
+      config
+    );
+    const draw = simulateShotTrajectoryPreview(
+      balls,
+      { aimAngle: 0, cueSpeed: 4.5, tipOffset: { a: 0, b: -0.75 } },
+      table,
+      config
+    );
+
+    expect(center.firstHitBallId).toBe(3);
+    expect(follow.firstHitBallId).toBe(3);
+    expect(draw.firstHitBallId).toBe(3);
+
+    const followDiff = Math.hypot(
+      follow.firstHitGhostPos!.x - center.firstHitGhostPos!.x,
+      follow.firstHitGhostPos!.y - center.firstHitGhostPos!.y
+    );
+    const drawDiff = Math.hypot(
+      draw.firstHitGhostPos!.x - center.firstHitGhostPos!.x,
+      draw.firstHitGhostPos!.y - center.firstHitGhostPos!.y
+    );
+    expect(followDiff).toBeLessThan(1e-4);
+    expect(drawDiff).toBeLessThan(1e-4);
   });
 
   it('matches live 480 Hz engine first ball-ball impact position within < 1.5 mm on a 0.80R English shot', () => {

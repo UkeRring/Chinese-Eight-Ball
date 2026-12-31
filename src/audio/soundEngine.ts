@@ -713,74 +713,145 @@ export class BilliardSoundEngine {
     now: number,
     entrySpeed: number,
   ): void {
-    const intensity = clamp(sanitizeNonNegative(entrySpeed) / 4.5, 0.3, 1.0);
-    const jitter = randomPitchFactor(0.035);
+    const speed = sanitizeNonNegative(entrySpeed);
+    const intensity = clamp(speed / 4.2, 0.32, 1.0);
+    // Power-pot boost kicks in smoothly above ~1.8 m/s for that crisp tournament "啪-咚哒!" slam
+    const powerFactor = clamp((speed - 1.4) / 2.6, 0, 1);
+    const jitter = randomPitchFactor(0.03);
 
-    // Tap 0: Initial leather pocket lip tap (220 Hz + filtered noise)
+    // Stage 0 (t = 0ms): Crisp leather pocket-back slam / lip contact
+    // Weighty low-mid pocket cavity boom (165 Hz -> 52 Hz)
     this.scheduleTone(ctx, dest, {
       startTime: now,
       type: 'sine',
-      startFreq: 220 * jitter,
-      endFreq: 140 * jitter,
-      pitchDuration: 0.035,
-      peakGain: 0.36 * intensity,
-      attack: 0.0018,
-      decay: 0.038,
+      startFreq: (150 + 35 * powerFactor) * jitter,
+      endFreq: 52 * jitter,
+      pitchDuration: 0.055,
+      peakGain: (0.44 + 0.34 * powerFactor) * intensity,
+      attack: 0.0012,
+      decay: 0.062,
     });
+    // Taut leather/pocket-liner slap ("啪!" — super satisfying on firm & power pots)
     this.scheduleNoiseBurst(ctx, dest, {
       startTime: now,
       filterType: 'bandpass',
-      frequency: 760 * jitter,
-      q: 1.4,
-      peakGain: 0.28 * intensity,
-      attack: 0.0015,
-      decay: 0.026,
+      frequency: (920 + 480 * powerFactor) * jitter,
+      q: 1.5,
+      peakGain: (0.28 + 0.42 * powerFactor) * intensity,
+      attack: 0.0008,
+      decay: 0.022 + 0.012 * powerFactor,
     });
+    if (powerFactor > 0.15) {
+      // High-energy pocket-back rubber/leather snap transient
+      this.scheduleNoiseBurst(ctx, dest, {
+        startTime: now + 0.002,
+        filterType: 'bandpass',
+        frequency: 2450 * jitter,
+        q: 1.8,
+        peakGain: 0.34 * powerFactor * intensity,
+        attack: 0.0006,
+        decay: 0.011,
+      });
+    }
 
-    // Tap 1 (+55 ms): Primary pocket cup drop thud (105 Hz -> 65 Hz)
-    const tap1Time = now + 0.055;
+    // Stage 1 (+42..54 ms): Heavy drop into leather cup / ball return tray ("咚哒！")
+    const dropTime = now + (0.054 - 0.014 * powerFactor);
     this.scheduleTone(ctx, dest, {
-      startTime: tap1Time,
+      startTime: dropTime,
       type: 'sine',
-      startFreq: 105 * jitter,
-      endFreq: 65 * jitter,
-      pitchDuration: 0.055,
-      peakGain: 0.40 * intensity,
-      attack: 0.003,
-      decay: 0.058,
+      startFreq: (122 + 18 * powerFactor) * jitter,
+      endFreq: 50 * jitter,
+      pitchDuration: 0.068,
+      peakGain: (0.48 + 0.24 * powerFactor) * intensity,
+      attack: 0.002,
+      decay: 0.072,
     });
-    this.scheduleNoiseBurst(ctx, dest, {
-      startTime: tap1Time,
-      filterType: 'lowpass',
-      frequency: 380,
-      q: 0.8,
-      peakGain: 0.16 * intensity,
-      attack: 0.0025,
+    // Hollow wooden/leather pocket body knock
+    this.scheduleTone(ctx, dest, {
+      startTime: dropTime,
+      type: 'triangle',
+      startFreq: 390 * jitter,
+      endFreq: 210 * jitter,
+      pitchDuration: 0.026,
+      peakGain: (0.18 + 0.16 * powerFactor) * intensity,
+      attack: 0.0012,
       decay: 0.028,
     });
+    this.scheduleNoiseBurst(ctx, dest, {
+      startTime: dropTime,
+      filterType: 'lowpass',
+      frequency: 520 + 240 * powerFactor,
+      q: 0.9,
+      peakGain: (0.22 + 0.16 * powerFactor) * intensity,
+      attack: 0.0018,
+      decay: 0.032,
+    });
 
-    // Tap 2 (+115 ms): Softer settling rattle inside pocket cup
-    const tap2Time = now + 0.115;
-    const settleJitter = jitter * 0.96;
+    // Iconic tournament ball-in-tray phenolic clack-rattle (slightly delayed after hitting cup)
+    const trayClackTime = dropTime + 0.016;
+    const clackJitter = randomPitchFactor(0.04);
     this.scheduleTone(ctx, dest, {
-      startTime: tap2Time,
+      startTime: trayClackTime,
       type: 'sine',
-      startFreq: 105 * settleJitter,
-      endFreq: 65 * settleJitter,
-      pitchDuration: 0.060,
-      peakGain: 0.26 * intensity,
-      attack: 0.0035,
-      decay: 0.064,
+      startFreq: 2180 * clackJitter,
+      peakGain: (0.14 + 0.22 * powerFactor) * intensity,
+      attack: 0.0005,
+      decay: 0.011,
+    });
+    this.scheduleTone(ctx, dest, {
+      startTime: trayClackTime,
+      type: 'triangle',
+      startFreq: 4100 * clackJitter,
+      peakGain: (0.07 + 0.14 * powerFactor) * intensity,
+      attack: 0.0004,
+      decay: 0.007,
+    });
+
+    // Stage 2 (+102..118 ms): Second bounce settle inside pocket channel
+    const settle1Time = dropTime + (0.064 - 0.008 * powerFactor);
+    const settleJitter = jitter * 0.95;
+    this.scheduleTone(ctx, dest, {
+      startTime: settle1Time,
+      type: 'sine',
+      startFreq: 112 * settleJitter,
+      endFreq: 56 * settleJitter,
+      pitchDuration: 0.056,
+      peakGain: (0.28 + 0.10 * powerFactor) * intensity,
+      attack: 0.0025,
+      decay: 0.062,
     });
     this.scheduleNoiseBurst(ctx, dest, {
-      startTime: tap2Time,
+      startTime: settle1Time,
       filterType: 'lowpass',
-      frequency: 340,
-      q: 0.8,
-      peakGain: 0.11 * intensity,
-      attack: 0.003,
+      frequency: 420,
+      q: 0.85,
+      peakGain: 0.14 * intensity,
+      attack: 0.002,
       decay: 0.026,
     });
+
+    // Stage 3 (+162..182 ms): Final subtle settling click on firm/power shots
+    if (intensity > 0.45) {
+      const settle2Time = settle1Time + 0.058;
+      this.scheduleTone(ctx, dest, {
+        startTime: settle2Time,
+        type: 'sine',
+        startFreq: 98 * settleJitter,
+        endFreq: 60 * settleJitter,
+        pitchDuration: 0.044,
+        peakGain: 0.16 * intensity,
+        attack: 0.003,
+        decay: 0.048,
+      });
+      this.scheduleTone(ctx, dest, {
+        startTime: settle2Time + 0.006,
+        type: 'sine',
+        startFreq: 2050 * clackJitter,
+        peakGain: 0.08 * powerFactor * intensity,
+        attack: 0.0006,
+        decay: 0.008,
+      });
+    }
   }
 
   private scheduleTone(ctx: AudioContext, dest: AudioNode, opts: ToneOptions): void {

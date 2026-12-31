@@ -13,6 +13,7 @@ import { getLabScenario, type LabScenario, type LabScenarioId } from './lab/scen
 import {
   BilliardPhysicsEngine,
   cloneBallState,
+  computeEffectiveAimAngle,
   createBall,
   degToRad,
   radToDeg,
@@ -28,6 +29,7 @@ import { computeTableViewport, TableRenderer2D } from './renderer/tableRenderer.
 import type {
   AimGuideMode,
   BallTrailMap,
+  PocketDropEffect,
   TableViewport,
 } from './renderer/types.js';
 import { Chinese8BallRules } from './rules/chinese8Ball.js';
@@ -199,14 +201,61 @@ function bootstrap(): void {
 
   let appMode: AppMode = 'match';
 
+  interface ActivePocketEffect {
+    ballId: number;
+    group: BallState['group'];
+    pocketId: PocketId;
+    entrySpeed: number;
+    startX: number;
+    startY: number;
+    pocketX: number;
+    pocketY: number;
+    startedAt: number;
+  }
+
+  const POCKET_EFFECT_DURATION_MS = 760;
+  let activePocketEffects: ActivePocketEffect[] = [];
+
+  const spawnPocketEffect = (
+    engine: BilliardPhysicsEngine,
+    ballId: number,
+    pocketId: PocketId,
+    entrySpeed: number
+  ): void => {
+    const pocket = engine.geometry.pockets.find((p) => p.id === pocketId);
+    if (!pocket) {
+      return;
+    }
+    const ball = engine.getBallById(ballId);
+    activePocketEffects.push({
+      ballId,
+      group: ball?.group ?? (ballId === 0 ? 'cue' : ballId === 8 ? 'eight' : ballId >= 9 ? 'stripe' : 'solid'),
+      pocketId,
+      entrySpeed,
+      startX: ball?.position.x ?? pocket.mouthCenter.x,
+      startY: ball?.position.y ?? pocket.mouthCenter.y,
+      pocketX: pocket.center.x,
+      pocketY: pocket.center.y,
+      startedAt: performance.now(),
+    });
+    renderDirty = true;
+    scheduleFrame();
+  };
+
   matchEngine.setEventListener((event) => {
     if (appMode === 'match') {
       soundEngine.playShotEvent(event);
+      if (event.type === 'ball-pocket') {
+        spawnPocketEffect(matchEngine, event.ballId, event.pocketId, event.entrySpeed);
+      }
     }
   });
   labEngine.setEventListener((event) => {
     if (appMode === 'lab') {
       soundEngine.playShotEvent(event);
+      if (event.type === 'ball-pocket') {
+        spawnPocketEffect(labEngine, event.ballId, event.pocketId, event.entrySpeed);
+      }
     }
   });
 
@@ -559,7 +608,8 @@ function bootstrap(): void {
     powerNormalized: number,
     customAimAngle: number,
     customTipOffset: TipOffsetNormalized,
-    isAI = false
+    isAI = false,
+    updatePresetSlider = false
   ): void => {
     const engine = activeEngine();
     const session = activeSession();
@@ -574,12 +624,21 @@ function bootstrap(): void {
 
     const clampedPower = Math.max(POWER_GAUGE_CANCEL_THRESHOLD, Math.min(1, powerNormalized));
 
-    if (!isAI) {
+    // Only update preset sliderPower when striking from the slider/Space button (NOT one-off
+    // gentle pulls on the vertical power gauge, so a soft 12% safety shot never truncates the
+    // next turn's long-distance trajectory preview!).
+    if (!isAI && updatePresetSlider) {
       session.sliderPower = clampedPower;
       if (appMode === 'lab') {
         labPanel.setPower(clampedPower, engine.config.maxCueSpeed);
       } else {
         matchPanel.setPower(clampedPower, engine.config.maxCueSpeed);
+      }
+    } else if (!isAI) {
+      if (appMode === 'lab') {
+        labPanel.setPower(session.sliderPower, engine.config.maxCueSpeed);
+      } else {
+        matchPanel.setPower(session.sliderPower, engine.config.maxCueSpeed);
       }
     }
 
@@ -633,7 +692,7 @@ function bootstrap(): void {
     }
   };
 
-  const executeHumanStrike = (powerNormalized: number): void => {
+  const executeHumanStrike = (powerNormalized: number, updatePresetSlider = false): void => {
     if (!canHumanStrikeNow()) {
       if (isPocketCallActiveNow() && matchState.calledPocket === null) {
         showTemporaryBanner('请先点击球桌上的目标袋口（或右侧面板）为黑 8 指袋！', 2200);
@@ -641,7 +700,13 @@ function bootstrap(): void {
       return;
     }
     const session = activeSession();
-    performStrikeInternal(powerNormalized, session.aimAngle, session.tipOffset, false);
+    performStrikeInternal(
+      powerNormalized,
+      session.aimAngle,
+      session.tipOffset,
+      false,
+      updatePresetSlider
+    );
   };
 
   // =========================================================================
@@ -1030,6 +1095,19 @@ function bootstrap(): void {
         renderDirty = true;
         scheduleFrame();
       },
+      onSpinDeflectionModeChange: (realistic) => {
+        matchEngine.config.enableSquirt = realistic;
+        matchEngine.config.ballBallFriction = realistic
+          ? DEFAULT_PHYSICS_CONFIG.ballBallFriction
+          : 0;
+        showTemporaryBanner(
+          realistic
+            ? '已切换为【真实让点】：左/右塞带真实偏移与推挤，看预测线微调'
+            : '已切换为【锁线直瞄】：锁线后调高低杆/左右塞不再改变进球方向',
+          2400
+        );
+        markDirty();
+      },
       onOpponentModeChange: (mode) => {
         opponentMode = mode;
         cancelPendingAITurn();
@@ -1065,7 +1143,7 @@ function bootstrap(): void {
         soundEngine.setVolume(vol);
         syncGlobalAudioUi();
       },
-      onStrikeWithPower: (p) => executeHumanStrike(p),
+      onStrikeWithPower: (p) => executeHumanStrike(p, true),
       onPowerPreviewChange: (p) => {
         matchSession.sliderPower = p;
         syncControlStates();
@@ -1119,7 +1197,7 @@ function bootstrap(): void {
       },
       onReplayLastShot: () => replayLastShot(),
       onResetScenario: () => loadScenario(activeScenario.id),
-      onStrikeWithPower: (p) => executeHumanStrike(p),
+      onStrikeWithPower: (p) => executeHumanStrike(p, true),
       onPowerPreviewChange: (p) => {
         labSession.sliderPower = p;
         syncControlStates();
@@ -1174,6 +1252,7 @@ function bootstrap(): void {
     }
     powerGauge.cancelExternal();
 
+    activePocketEffects = [];
     appMode = nextMode;
     isCharging = false;
     chargePower = 0;
@@ -1442,12 +1521,17 @@ function bootstrap(): void {
 
     let aimPreview = null;
     if (renderDirty || telemetryDirty || previewDirty) {
+      const effectiveStandardAimAngle = computeEffectiveAimAngle(
+        displayAimAngle,
+        cachedConstraint ? cachedConstraint.clampedTipOffset : displayTipOffset,
+        engine.config
+      );
       aimPreview =
         canShowCue && cueBall && !cueBall.pocketed && !labMoveActive
           ? computeAimPreview(
               cueBall,
               engine.getBalls(),
-              displayAimAngle,
+              effectiveStandardAimAngle,
               engine.geometry,
               table.ballRadius
             )
@@ -1467,10 +1551,14 @@ function bootstrap(): void {
       if (now - lastPreviewComputeAt >= 28) {
         lastPreviewComputeAt = now;
         previewDirty = false;
-        // Align minimum preview power cleanly with actual strike minimum (Fixes P1-5)
+        // When actively pulling the power bar, preview at exact live chargePower;
+        // when aiming idle in Match mode, use at least 55% preview power so full-table long
+        // pots and 1-rail bank shots (翻袋) always reach all the way to the pocket!
         const effectivePower = isCharging
           ? Math.max(POWER_GAUGE_CANCEL_THRESHOLD, chargePower)
-          : Math.max(0.18, session.sliderPower);
+          : appMode === 'match'
+            ? Math.max(0.55, session.sliderPower)
+            : Math.max(0.22, session.sliderPower);
         cachedTrajectoryPreview = simulateShotTrajectoryPreview(
           engine.getBalls(),
           {
@@ -1490,6 +1578,31 @@ function bootstrap(): void {
     } else if (aimGuideMode !== 'pro-tangent' || !humanCanAim || labMoveActive) {
       cachedTrajectoryPreview = null;
       previewDirty = false;
+    }
+
+    // Advance active visual pocket-drop animations
+    let renderedPocketEffects: PocketDropEffect[] = [];
+    if (activePocketEffects.length > 0) {
+      const remaining: ActivePocketEffect[] = [];
+      for (const fx of activePocketEffects) {
+        const progress = (now - fx.startedAt) / POCKET_EFFECT_DURATION_MS;
+        if (progress < 1) {
+          remaining.push(fx);
+          renderedPocketEffects.push({
+            ballId: fx.ballId,
+            group: fx.group,
+            pocketId: fx.pocketId,
+            entrySpeed: fx.entrySpeed,
+            startX: fx.startX,
+            startY: fx.startY,
+            pocketX: fx.pocketX,
+            pocketY: fx.pocketY,
+            progress: Math.max(0, progress),
+          });
+        }
+      }
+      activePocketEffects = remaining;
+      renderDirty = true;
     }
 
     if (renderDirty) {
@@ -1523,6 +1636,7 @@ function bootstrap(): void {
         showTangentLabel: appMode === 'lab',
         currentTrails: session.trails,
         comparisonTrails: appMode === 'lab' ? session.comparisonTrails : null,
+        pocketEffects: renderedPocketEffects,
         bannerText: displayedBanner,
         ballInHandZone: isCueBallInHandNow() ? matchState.ballInHand : 'none',
         pocketCallActive: isPocketCallActiveNow(),
@@ -1554,12 +1668,13 @@ function bootstrap(): void {
       telemetryDirty = false;
     }
 
-    // Only keep rAF alive when simulation, throttle, or animation actually needs another frame
+    // Only keep rAF alive when simulation, pocket FX, throttle, or animation needs another frame
     if (
       !engine.isAtRest() ||
       session.wasMoving ||
       renderDirty ||
       previewPendingThrottle ||
+      activePocketEffects.length > 0 ||
       isAIAnimatingCue
     ) {
       rafId = requestAnimationFrame(tick);

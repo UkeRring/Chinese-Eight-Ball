@@ -9,6 +9,7 @@ import { BALL_COLORS, renderBall2D } from './ballRenderer.js';
 import {
   worldToScreen,
   type BallTrailMap,
+  type PocketDropEffect,
   type TableRenderState,
   type TableViewport,
 } from './types.js';
@@ -124,6 +125,10 @@ export class TableRenderer2D {
           ball.id === state.draggingBallId
         );
       }
+    }
+
+    if (state.pocketEffects && state.pocketEffects.length > 0) {
+      this.drawPocketDropEffects(ctx, vp, state.pocketEffects);
     }
 
     if (state.canShoot && !state.moveBallsMode) {
@@ -1097,37 +1102,39 @@ export class TableRenderer2D {
           );
         }
 
-        // 2. Struck target ball trajectory: sleek smoothly fading solid amber-gold beam
+        // 2. Struck target ball trajectory: bright, legible solid amber-gold beam
+        // Keeps strong visibility all the way into pockets on full-table long shots & bank shots (翻袋)
         if (traj.targetPath && traj.targetPath.points.length >= 2) {
           const tPts = traj.targetPath.points;
+          const isPocketed = traj.targetPath.pocketed;
           this.drawTaperedPath(
             ctx,
             vp,
             tPts,
-            2.2,
-            0.90,
-            0.12,
+            isPocketed ? 2.4 : 2.15,
+            0.94,
+            isPocketed ? 0.78 : 0.42,
             targetBeamColor
           );
 
-          // Glowing emerald pocket-target ring only when predicted to pocket
-          if (traj.targetPath.pocketed) {
+          // Glowing emerald pocket-target ring when predicted to pocket (including bank shots!)
+          if (isPocketed) {
             const tLast = tPts[tPts.length - 1];
             const tLastS = worldToScreen(vp, tLast.x, tLast.y);
             ctx.save();
             ctx.setLineDash([]);
             ctx.beginPath();
-            ctx.arc(tLastS.x, tLastS.y, 10.5, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(52, 211, 153, 0.32)';
-            ctx.lineWidth = 1.25;
+            ctx.arc(tLastS.x, tLastS.y, 11.5, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(52, 211, 153, 0.36)';
+            ctx.lineWidth = 1.4;
             ctx.stroke();
 
             ctx.beginPath();
-            ctx.arc(tLastS.x, tLastS.y, 6.8, 0, Math.PI * 2);
-            ctx.fillStyle = 'rgba(16, 185, 129, 0.24)';
+            ctx.arc(tLastS.x, tLastS.y, 7.2, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(16, 185, 129, 0.28)';
             ctx.fill();
             ctx.strokeStyle = '#34d399';
-            ctx.lineWidth = 2.0;
+            ctx.lineWidth = 2.2;
             ctx.stroke();
             ctx.restore();
           }
@@ -1205,14 +1212,14 @@ export class TableRenderer2D {
         const bounceS = worldToScreen(vp, cPts[bounceIdx].x, cPts[bounceIdx].y);
         this.drawGhostBall(ctx, bounceS, rPx, aimLocked);
       } else {
-        // Case A3: Open-table curved path (soft shot or straight into pocket)
+        // Case A3: Open-table curved path (soft pull stopping short or straight into pocket)
         this.drawTaperedPath(
           ctx,
           vp,
           cPts,
           2.0,
           0.88,
-          0.12,
+          0.24,
           aimLocked
             ? () => ({ r: 52, g: 211, b: 153, alphaScale: 1.0 })
             : cueSpinColor
@@ -1221,7 +1228,26 @@ export class TableRenderer2D {
         const cLastS = worldToScreen(vp, cLast.x, cLast.y);
         this.drawCueEndMarker(ctx, cLastS, traj.cuePath.pocketed, cLast.mode);
 
-        if (!traj.cuePath.pocketed && aimLocked) {
+        // If a very gentle pull stops before reaching a distant target ball, draw a subtle
+        // geometric continuation line & ghost ring so the player never loses sight of their aim!
+        if (!traj.cuePath.pocketed && preview && preview.hitKind === 'ball') {
+          const ghostS = worldToScreen(vp, preview.ghostPos.x, preview.ghostPos.y);
+          const remPx = Math.hypot(ghostS.x - cLastS.x, ghostS.y - cLastS.y);
+          if (remPx > rPx * 0.8) {
+            ctx.save();
+            ctx.setLineDash([4, 5]);
+            ctx.lineWidth = 1.15;
+            ctx.strokeStyle = aimLocked
+              ? 'rgba(52, 211, 153, 0.34)'
+              : 'rgba(255, 255, 255, 0.24)';
+            ctx.beginPath();
+            ctx.moveTo(cLastS.x, cLastS.y);
+            ctx.lineTo(ghostS.x, ghostS.y);
+            ctx.stroke();
+            ctx.restore();
+            this.drawGhostBall(ctx, ghostS, rPx, aimLocked);
+          }
+        } else if (!traj.cuePath.pocketed && aimLocked) {
           const ghostS = worldToScreen(vp, cLast.x, cLast.y);
           this.drawGhostBall(ctx, ghostS, rPx, true);
         }
@@ -1453,6 +1479,125 @@ export class TableRenderer2D {
       ctx.textBaseline = 'middle';
       ctx.fillText(text, bx, by + 0.5);
       ctx.restore();
+    }
+  }
+
+  private drawPocketDropEffects(
+    ctx: CanvasRenderingContext2D,
+    vp: TableViewport,
+    effects: readonly PocketDropEffect[]
+  ): void {
+    const baseRPx = this.table.ballRadius * vp.scale;
+
+    for (const fx of effects) {
+      const p = clamp(fx.progress, 0, 1);
+      const isCue = fx.ballId === 0 || fx.group === 'cue';
+      const isPowerPot = !isCue && fx.entrySpeed >= 2.2;
+      const pocketS = worldToScreen(vp, fx.pocketX, fx.pocketY);
+      const startS = worldToScreen(vp, fx.startX, fx.startY);
+
+      // 1. Smooth shrinking ball sink into the dark leather pocket well (first 30% = ~225 ms)
+      if (p < 0.32) {
+        const tDrop = p / 0.32;
+        const eased = 1 - (1 - tDrop) * (1 - tDrop);
+        const bx = startS.x + (pocketS.x - startS.x) * eased;
+        const by = startS.y + (pocketS.y - startS.y) * eased;
+        const br = baseRPx * (1 - 0.52 * eased);
+
+        ctx.save();
+        ctx.globalAlpha = 1 - tDrop * 0.92;
+        ctx.beginPath();
+        ctx.arc(bx, by, br, 0, Math.PI * 2);
+        ctx.fillStyle = BALL_COLORS[fx.ballId] ?? '#f5f2e9';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.35)';
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 2. Velocity-scaled expanding shock-ring around pocket mouth (0 -> 65%)
+      if (p < 0.68) {
+        const tRing = p / 0.68;
+        const eased = 1 - Math.pow(1 - tRing, 3);
+        const ringBase = baseRPx * 1.15;
+        const ringExpand = baseRPx * (isPowerPot ? 2.1 : 1.35);
+        const ringR = ringBase + ringExpand * eased;
+        const ringAlpha = (1 - tRing) * (isPowerPot ? 0.95 : 0.72);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(pocketS.x, pocketS.y, ringR, 0, Math.PI * 2);
+        ctx.strokeStyle = isCue
+          ? `rgba(251, 113, 133, ${ringAlpha.toFixed(3)})`
+          : isPowerPot
+            ? `rgba(250, 204, 21, ${ringAlpha.toFixed(3)})`
+            : `rgba(52, 211, 153, ${ringAlpha.toFixed(3)})`;
+        ctx.lineWidth = isPowerPot ? 3.2 - 1.6 * tRing : 2.2 - 1.0 * tRing;
+        ctx.stroke();
+
+        // Secondary crisp inner emerald ring on high-speed power pots
+        if (isPowerPot && tRing < 0.75) {
+          const t2 = tRing / 0.75;
+          const r2 = ringBase * 0.95 + baseRPx * 1.15 * t2;
+          ctx.beginPath();
+          ctx.arc(pocketS.x, pocketS.y, r2, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(52, 211, 153, ${((1 - t2) * 0.78).toFixed(3)})`;
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // 3. Clean rising micro-badge near the pocket (0 -> 100%)
+      const labelAlpha =
+        p < 0.14 ? p / 0.14 : p > 0.65 ? (1 - p) / 0.35 : 1;
+      if (labelAlpha > 0.02) {
+        const label = isCue
+          ? '白球洗袋'
+          : fx.ballId === 8
+            ? isPowerPot
+              ? '💥 爆袋 黑8'
+              : '黑8 进袋'
+            : isPowerPot
+              ? `💥 爆袋 ${fx.ballId}号`
+              : `${fx.ballId}号 进袋`;
+
+        // Push slightly inward toward table center so corner badges stay inside viewport
+        const inwardX = fx.pocketX > 0 ? -24 : fx.pocketX < 0 ? 24 : 0;
+        const inwardY = fx.pocketY > 0 ? 22 : -22;
+        const risePx = -18 * (1 - Math.pow(1 - p, 2));
+
+        ctx.save();
+        ctx.globalAlpha = clamp(labelAlpha, 0, 1);
+        ctx.font =
+          '700 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+        const w = ctx.measureText(label).width + 14;
+        const h = 20;
+        const cx = clamp(pocketS.x + inwardX, w * 0.5 + 8, vp.width - w * 0.5 - 8);
+        const cy = clamp(pocketS.y + inwardY + risePx, h * 0.5 + 8, vp.height - h * 0.5 - 8);
+
+        drawRoundedRect(ctx, cx - w * 0.5, cy - h * 0.5, w, h, 10);
+        ctx.fillStyle = isCue
+          ? 'rgba(136, 19, 55, 0.90)'
+          : isPowerPot
+            ? 'rgba(146, 64, 14, 0.92)'
+            : 'rgba(6, 78, 59, 0.90)';
+        ctx.fill();
+        ctx.strokeStyle = isCue
+          ? 'rgba(251, 113, 133, 0.80)'
+          : isPowerPot
+            ? 'rgba(250, 204, 21, 0.88)'
+            : 'rgba(52, 211, 153, 0.78)';
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, cx, cy + 0.5);
+        ctx.restore();
+      }
     }
   }
 

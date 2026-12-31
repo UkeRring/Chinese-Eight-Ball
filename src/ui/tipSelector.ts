@@ -293,10 +293,18 @@ export class TipSelectorWidget {
 
     const dx = x - CENTER;
     const dy = y - CENTER;
-    const rawOffset: TipOffsetNormalized = {
-      a: dx / BALL_RADIUS_PX,
-      b: -(dy / BALL_RADIUS_PX),
-    };
+    let a = dx / BALL_RADIUS_PX;
+    let b = -(dy / BALL_RADIUS_PX);
+    // Gentle axis magnetic snap (±0.055R) so dragging pure High/Low stays exact a = 0.00R
+    // without introducing unintended side-spin squirt/throw!
+    const AXIS_SNAP_THRESHOLD = 0.055;
+    if (Math.abs(a) < AXIS_SNAP_THRESHOLD) {
+      a = 0;
+    }
+    if (Math.abs(b) < AXIS_SNAP_THRESHOLD) {
+      b = 0;
+    }
+    const rawOffset: TipOffsetNormalized = { a, b };
     this.tipOffset = sanitizeOffset(rawOffset, MAX_DRAG_RADIUS);
     this.syncUi();
     this.callbacks.onChange({ a: this.tipOffset.a, b: this.tipOffset.b });

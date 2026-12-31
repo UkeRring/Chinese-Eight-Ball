@@ -23,6 +23,7 @@ export interface MatchPanelCallbacks {
   onBreakEightChoice: (choice: BreakEightChoice) => void;
   onAimGuideChange: (mode: AimGuideMode) => void;
   onToggleMatchTrails: (enabled: boolean) => void;
+  onSpinDeflectionModeChange?: (realistic: boolean) => void;
   onOpponentModeChange: (mode: MatchOpponentMode) => void;
   onAIDifficultyChange: (difficulty: AIDifficulty) => void;
   onToggleMute: (muted: boolean) => void;
@@ -376,6 +377,8 @@ export class MatchControlsPanel {
   private readonly aiDifficultyButtons = new Map<AIDifficulty, HTMLButtonElement>();
   private readonly aiDifficultyDescEl: HTMLDivElement;
   private readonly aimGuideButtons = new Map<AimGuideMode, HTMLButtonElement>();
+  private readonly spinModeButtons = new Map<'realistic' | 'arcade', HTMLButtonElement>();
+  private readonly spinModeDescEl: HTMLDivElement;
   private readonly matchTrailsCheckbox: HTMLInputElement;
   private readonly sidebarMuteCheckbox: HTMLInputElement;
   private readonly volumeSlider: HTMLInputElement;
@@ -856,6 +859,45 @@ export class MatchControlsPanel {
 
     aimGroup.append(aimLabel, segControl, trailsLabel);
 
+    // Spin deflection physics mode: Realistic (Squirt + SIT) vs Arcade Lock (Zero-Deflection)
+    const spinModeGroup = document.createElement('div');
+    spinModeGroup.className = 'match-setting-group';
+
+    const spinModeLabel = document.createElement('div');
+    spinModeLabel.className = 'match-setting-label';
+    spinModeLabel.textContent = '加塞物理手感';
+
+    const spinModeSeg = document.createElement('div');
+    spinModeSeg.className = 'segmented-control segmented-control-2';
+    spinModeSeg.setAttribute('role', 'group');
+    spinModeSeg.setAttribute('aria-label', '加塞物理手感');
+
+    for (const item of [
+      { key: 'realistic' as const, label: '真实让点' },
+      { key: 'arcade' as const, label: '锁线直瞄' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'segmented-btn';
+      btn.dataset.spinMode = item.key;
+      btn.textContent = item.label;
+      btn.setAttribute('aria-pressed', 'false');
+      const onClick = (): void => {
+        const realistic = item.key === 'realistic';
+        this.setSpinDeflectionMode(realistic);
+        this.callbacks.onSpinDeflectionModeChange?.(realistic);
+      };
+      btn.addEventListener('click', onClick);
+      this.cleanups.push(() => btn.removeEventListener('click', onClick));
+      this.spinModeButtons.set(item.key, btn);
+      spinModeSeg.append(btn);
+    }
+
+    const spinModeDesc = document.createElement('div');
+    spinModeDesc.className = 'ai-difficulty-desc';
+    this.spinModeDescEl = spinModeDesc;
+    spinModeGroup.append(spinModeLabel, spinModeSeg, spinModeDesc);
+
     const audioGroup = document.createElement('div');
     audioGroup.className = 'match-audio-controls';
 
@@ -913,7 +955,7 @@ export class MatchControlsPanel {
     audioRow.append(muteLabel, volumeWrap);
     audioGroup.append(audioRow);
 
-    settingsCard.append(settingsHeader, oppGroup, aimGroup, audioGroup);
+    settingsCard.append(settingsHeader, oppGroup, aimGroup, spinModeGroup, audioGroup);
 
     // =========================================================================
     // 6. Sidebar Card 5: Remaining Balls Overview (2-Row Rack + Black 8)
@@ -978,6 +1020,7 @@ export class MatchControlsPanel {
 
     // Apply clean initial UI state
     this.setAimGuideMode('pro-tangent');
+    this.setSpinDeflectionMode(true);
     this.setOpponentConfig(this.opponentMode, this.aiDifficulty);
     this.setAudioState(this.muted, this.volume);
     this.setPower(this.powerNormalized, this.maxCueSpeed);
@@ -1034,6 +1077,21 @@ export class MatchControlsPanel {
 
   public setShowTrails(enabled: boolean): void {
     this.matchTrailsCheckbox.checked = enabled;
+  }
+
+  public setSpinDeflectionMode(realistic: boolean): void {
+    const activeKey: 'realistic' | 'arcade' = realistic ? 'realistic' : 'arcade';
+    for (const [key, btn] of this.spinModeButtons) {
+      const active = key === activeKey;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    setTextIfChanged(
+      this.spinModeDescEl,
+      realistic
+        ? '真实台球：左/右塞带自然偏移(Squirt)与推挤(SIT)，看预测线微调让点'
+        : '腾讯桌球风：锁线后调高低杆/左右塞绝不偏杆，旋转仅作用于撞后走位'
+    );
   }
 
   private syncOpponentUI(): void {

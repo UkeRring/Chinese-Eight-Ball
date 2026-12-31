@@ -87,7 +87,8 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
   maxSafeTipOffsetRatio: 0.85,
   maxNormalElevationDeg: 25,
   enableSquirt: true,
-  squirtFactor: 0.032,
+  // Modern low-deflection tournament shaft (~0.8°/R squirt instead of old thick house cue)
+  squirtFactor: 0.014,
   swerveScale: 1.0,
 
   substepFrequency: 480,
