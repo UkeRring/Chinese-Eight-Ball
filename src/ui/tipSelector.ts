@@ -6,6 +6,8 @@ import type {
 
 export interface TipSelectorCallbacks {
   onChange: (offset: TipOffsetNormalized) => void;
+  /** Optional quick toggle between arcade zero-deflection ('arcade') and realistic squirt/SIT/swerve ('realistic') */
+  onSpinModeChange?: (realistic: boolean) => void;
 }
 
 type TipStatusKey = 'normal' | 'elevated' | 'rail' | 'ball' | 'both';
@@ -15,6 +17,8 @@ const CENTER = 74;
 const BALL_RADIUS_PX = 62;
 const NATURAL_ROLL_RATIO = 0.4;
 const MAX_DRAG_RADIUS = 0.84;
+// Wider magnetic axis snap (~5.6 px on 62 px radius) so vertical High/Low drags stay exact a = 0.00R
+const AXIS_SNAP_THRESHOLD = 0.09;
 const OBSTRUCTION_GRID_N = 44;
 const OBSTRUCTION_DISK_MAX_R2 = 0.98;
 
@@ -87,12 +91,16 @@ export class TipSelectorWidget {
   private readonly horizValueEl: HTMLSpanElement;
   private readonly vertValueEl: HTMLSpanElement;
   private readonly resetBtn: HTMLButtonElement;
+  private readonly spinModeBarEl: HTMLDivElement;
+  private readonly spinArcadeBtn: HTMLButtonElement;
+  private readonly spinRealisticBtn: HTMLButtonElement;
   private readonly cleanups: Array<() => void> = [];
 
   private tipOffset: TipOffsetNormalized = { a: 0, b: 0 };
   private constraint: CueConstraintResult | null = null;
   private blockedMaskPath: Path2D | null = null;
   private blockedSampleCount = 0;
+  private spinModeRealistic = false;
 
   private isDragging = false;
   private activePointerId: number | null = null;
@@ -129,6 +137,48 @@ export class TipSelectorWidget {
 
     statusGroup.append(badge, elevation);
     header.append(title, statusGroup);
+
+    // Compact above-the-fold Spin Physics Mode bar (Fixes P1-4: no longer buried below 1088px!)
+    const spinModeBar = document.createElement('div');
+    spinModeBar.className = 'tip-spin-mode-bar';
+    spinModeBar.setAttribute('role', 'group');
+    spinModeBar.setAttribute('aria-label', '加塞偏移模式');
+
+    const spinArcadeBtn = document.createElement('button');
+    spinArcadeBtn.type = 'button';
+    spinArcadeBtn.className = 'tip-spin-mode-btn is-active';
+    spinArcadeBtn.dataset.spinMode = 'arcade';
+    spinArcadeBtn.setAttribute('aria-pressed', 'true');
+    spinArcadeBtn.title = '腾讯桌球手感：锁线后调高低杆/左右塞绝不偏杆，旋转仅影响撞后走位';
+    spinArcadeBtn.textContent = '锁线直瞄';
+
+    const spinRealisticBtn = document.createElement('button');
+    spinRealisticBtn.type = 'button';
+    spinRealisticBtn.className = 'tip-spin-mode-btn';
+    spinRealisticBtn.dataset.spinMode = 'realistic';
+    spinRealisticBtn.setAttribute('aria-pressed', 'false');
+    spinRealisticBtn.title = '职业拟真物理：左/右塞带真实偏移(Squirt)、推挤(SIT)与抬杆弧线';
+    spinRealisticBtn.textContent = '真实让点';
+
+    const onArcadeClick = (): void => {
+      this.setSpinMode(false);
+      this.callbacks.onSpinModeChange?.(false);
+    };
+    const onRealisticClick = (): void => {
+      this.setSpinMode(true);
+      this.callbacks.onSpinModeChange?.(true);
+    };
+    spinArcadeBtn.addEventListener('click', onArcadeClick);
+    spinRealisticBtn.addEventListener('click', onRealisticClick);
+    this.cleanups.push(() => {
+      spinArcadeBtn.removeEventListener('click', onArcadeClick);
+      spinRealisticBtn.removeEventListener('click', onRealisticClick);
+    });
+
+    spinModeBar.append(spinArcadeBtn, spinRealisticBtn);
+    this.spinModeBarEl = spinModeBar;
+    this.spinArcadeBtn = spinArcadeBtn;
+    this.spinRealisticBtn = spinRealisticBtn;
 
     // Interactive cue-ball face canvas
     const canvasWrap = document.createElement('div');
@@ -180,7 +230,7 @@ export class TipSelectorWidget {
 
     const hintEl = document.createElement('span');
     hintEl.className = 'tip-drag-hint';
-    hintEl.textContent = '直接在白球上点击或拖动选点（不呲杆）';
+    hintEl.textContent = '拖动选点 · 近中线自动吸附纯高/低杆';
 
     const resetBtn = document.createElement('button');
     resetBtn.type = 'button';
@@ -197,7 +247,7 @@ export class TipSelectorWidget {
 
     actionsRow.append(hintEl, resetBtn);
 
-    card.append(header, canvasWrap, readout, actionsRow);
+    card.append(header, spinModeBar, canvasWrap, readout, actionsRow);
     container.append(card);
 
     this.bindCanvasEvents();
@@ -213,6 +263,20 @@ export class TipSelectorWidget {
     this.constraint = constraint;
     this.rebuildObstructionMask();
     this.syncUi();
+  }
+
+  public setSpinMode(realistic: boolean, visible = true): void {
+    this.spinModeRealistic = realistic;
+    this.spinModeBarEl.hidden = !visible;
+    this.spinModeBarEl.style.display = visible ? '' : 'none';
+    this.spinArcadeBtn.classList.toggle('is-active', !realistic);
+    this.spinArcadeBtn.setAttribute('aria-pressed', !realistic ? 'true' : 'false');
+    this.spinRealisticBtn.classList.toggle('is-active', realistic);
+    this.spinRealisticBtn.setAttribute('aria-pressed', realistic ? 'true' : 'false');
+  }
+
+  public getSpinModeRealistic(): boolean {
+    return this.spinModeRealistic;
   }
 
   public destroy(): void {
@@ -295,9 +359,7 @@ export class TipSelectorWidget {
     const dy = y - CENTER;
     let a = dx / BALL_RADIUS_PX;
     let b = -(dy / BALL_RADIUS_PX);
-    // Gentle axis magnetic snap (±0.055R) so dragging pure High/Low stays exact a = 0.00R
-    // without introducing unintended side-spin squirt/throw!
-    const AXIS_SNAP_THRESHOLD = 0.055;
+    // Wider axis magnetic snap (±0.09R ≈ 5.6 px) so dragging pure High/Low stays exact a = 0.00R
     if (Math.abs(a) < AXIS_SNAP_THRESHOLD) {
       a = 0;
     }
@@ -501,13 +563,29 @@ export class TipSelectorWidget {
       ctx.restore();
     }
 
-    // Fine coordinate crosshair (a = 0, b = 0)
+    // Fine coordinate crosshair (a = 0, b = 0) with emerald snap highlight when locked to pure axis
+    const activeForCross =
+      this.constraint !== null ? this.constraint.clampedTipOffset : this.tipOffset;
+    const snappedVertical =
+      Math.abs(activeForCross.a) < 1e-4 && Math.abs(activeForCross.b) >= 0.02;
+    const snappedHorizontal =
+      Math.abs(activeForCross.b) < 1e-4 && Math.abs(activeForCross.a) >= 0.02;
+
     ctx.save();
-    ctx.strokeStyle = 'rgba(71, 85, 105, 0.25)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = snappedHorizontal
+      ? 'rgba(16, 185, 129, 0.72)'
+      : 'rgba(71, 85, 105, 0.25)';
+    ctx.lineWidth = snappedHorizontal ? 1.5 : 1;
     ctx.beginPath();
     ctx.moveTo(CENTER - BALL_RADIUS_PX + 6, CENTER);
     ctx.lineTo(CENTER + BALL_RADIUS_PX - 6, CENTER);
+    ctx.stroke();
+
+    ctx.strokeStyle = snappedVertical
+      ? 'rgba(16, 185, 129, 0.72)'
+      : 'rgba(71, 85, 105, 0.25)';
+    ctx.lineWidth = snappedVertical ? 1.5 : 1;
+    ctx.beginPath();
     ctx.moveTo(CENTER, CENTER - BALL_RADIUS_PX + 6);
     ctx.lineTo(CENTER, CENTER + BALL_RADIUS_PX - 6);
     ctx.stroke();

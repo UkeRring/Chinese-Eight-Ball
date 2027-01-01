@@ -164,6 +164,33 @@ describe('Cue Strike Dynamics & Spin Calibration', () => {
     expect(edgeSpeed / centerSpeed).toBeGreaterThan(0.55);
   });
 
+  it('decouples horizontal (a) and vertical (b) soft-knee mapping so squirt stays invariant when adjusting follow/draw', () => {
+    const baseAim = 0.25;
+    const mZero = mapUiTipOffsetToPhysical({ a: 0.5, b: 0 });
+    const mHigh = mapUiTipOffsetToPhysical({ a: 0.5, b: 0.6 });
+    const mLow = mapUiTipOffsetToPhysical({ a: 0.5, b: -0.6 });
+    const mExtremeDiag = mapUiTipOffsetToPhysical({ a: 0.7, b: 0.7 });
+
+    // Horizontal physical offset a_phys is strictly invariant to vertical tip offset b
+    expect(Math.abs(mHigh.a - mZero.a)).toBeLessThan(1e-12);
+    expect(Math.abs(mLow.a - mZero.a)).toBeLessThan(1e-12);
+    expect(mHigh.b).toBeCloseTo(0.56745, 4);
+    expect(mLow.b).toBeCloseTo(-0.56745, 4);
+
+    // Extreme diagonal corner clamps combined radius within 0.76 while preserving a_phys exactly
+    const mAOnly70 = mapUiTipOffsetToPhysical({ a: 0.7, b: 0 });
+    expect(Math.abs(mExtremeDiag.a - mAOnly70.a)).toBeLessThan(1e-12);
+    expect(Math.hypot(mExtremeDiag.a, mExtremeDiag.b)).toBeLessThanOrEqual(0.76 + 1e-9);
+
+    // Squirt effective aim angle is identical (< 1e-9 rad) across b = 0, +0.60, -0.60
+    const angleZero = computeEffectiveAimAngle(baseAim, { a: 0.5, b: 0 }, DEFAULT_PHYSICS_CONFIG);
+    const angleHigh = computeEffectiveAimAngle(baseAim, { a: 0.5, b: 0.6 }, DEFAULT_PHYSICS_CONFIG);
+    const angleLow = computeEffectiveAimAngle(baseAim, { a: 0.5, b: -0.6 }, DEFAULT_PHYSICS_CONFIG);
+
+    expect(Math.abs(angleHigh - angleZero)).toBeLessThan(1e-9);
+    expect(Math.abs(angleLow - angleZero)).toBeLessThan(1e-9);
+  });
+
   it('produces natural swerve curve toward the side of English when cue is elevated', () => {
     const engine = new BilliardPhysicsEngine(CHINESE_8_BALL_TABLE, { enableSquirt: false });
     const R = CHINESE_8_BALL_TABLE.ballRadius;
@@ -891,6 +918,115 @@ describe('15-Ball Full-Power Break Stress Test (防穿模与开球稳定性)', (
             active[i].position.y - active[j].position.y
           );
           expect(dist).toBeGreaterThanOrEqual(2 * R - 0.0005);
+        }
+      }
+    }
+  });
+
+  it('produces realistic symmetric 15-ball break scatter at 88% (7.48 m/s) and 100% (8.5 m/s) power via Hertzian cluster solver', () => {
+    const R = CHINESE_8_BALL_TABLE.ballRadius;
+    const footSpot = CHINESE_8_BALL_TABLE.footSpot;
+
+    const cases = [
+      { label: '88%', cueSpeed: 0.88 * DEFAULT_PHYSICS_CONFIG.maxCueSpeed, seed: 42 },
+      { label: '100%', cueSpeed: DEFAULT_PHYSICS_CONFIG.maxCueSpeed, seed: 101 },
+    ];
+
+    for (const tc of cases) {
+      let seed = tc.seed;
+      const rng = () => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed / 4294967296;
+      };
+
+      const rack = createChinese8BallRack(CHINESE_8_BALL_TABLE, { rng });
+      // Tight rack must remain strictly non-overlapping (dist >= 2*R + 1e-6)
+      for (let i = 1; i < rack.length; i++) {
+        for (let j = i + 1; j < rack.length; j++) {
+          const dist = Math.hypot(
+            rack[i].position.x - rack[j].position.x,
+            rack[i].position.y - rack[j].position.y
+          );
+          expect(dist).toBeGreaterThanOrEqual(2 * R + 1e-6);
+        }
+      }
+
+      const initialPositions = new Map(
+        rack.map((b) => [b.id, { x: b.position.x, y: b.position.y }])
+      );
+
+      const engine = new BilliardPhysicsEngine(CHINESE_8_BALL_TABLE);
+      engine.setBalls(rack);
+      engine.strikeCueBall({
+        aimAngle: 0,
+        cueSpeed: tc.cueSpeed,
+        tipOffset: { a: 0, b: 0.1 },
+      });
+
+      let prevEnergy = engine.computeTotalKineticEnergy();
+      expect(prevEnergy).toBeGreaterThan(0);
+
+      let capturedPostImpact = false;
+      let stepsSinceFirstHit = 0;
+      let fastObjectBallsAfterImpact = 0;
+
+      for (let step = 0; step < 5000 && !engine.isAtRest(); step++) {
+        engine.step(1 / 240);
+        const currEnergy = engine.computeTotalKineticEnergy();
+        expect(currEnergy).toBeLessThanOrEqual(prevEnergy + 1e-6);
+        prevEnergy = currEnergy;
+
+        const logNow = engine.getCurrentShotLog()!;
+        if (!capturedPostImpact && logNow.firstBallHitId !== null) {
+          stepsSinceFirstHit++;
+          if (stepsSinceFirstHit === 1) {
+            capturedPostImpact = true;
+            fastObjectBallsAfterImpact = engine
+              .getBalls()
+              .filter((b) => b.id !== 0 && lengthXY(b.velocity) >= 1.0).length;
+          }
+        }
+      }
+
+      expect(engine.isAtRest()).toBe(true);
+      expect(capturedPostImpact).toBe(true);
+      expect(fastObjectBallsAfterImpact).toBeGreaterThanOrEqual(8);
+
+      const log = engine.getCurrentShotLog()!;
+      const objectCushionHits = log.cushionHitBallIds.filter((id) => id !== 0).length;
+      expect(objectCushionHits).toBeGreaterThanOrEqual(8);
+
+      const objectBalls = engine.getBalls().filter((b) => b.id !== 0);
+      const remainingNearFootSpot = objectBalls.filter(
+        (b) =>
+          !b.pocketed &&
+          Math.hypot(b.position.x - footSpot.x, b.position.y - footSpot.y) <= 0.25
+      ).length;
+      expect(remainingNearFootSpot).toBeLessThanOrEqual(4);
+
+      const meanDisplacement =
+        objectBalls.reduce((sum, b) => {
+          const p0 = initialPositions.get(b.id)!;
+          return sum + Math.hypot(b.position.x - p0.x, b.position.y - p0.y);
+        }, 0) / objectBalls.length;
+      expect(meanDisplacement).toBeGreaterThanOrEqual(0.55);
+
+      // Zero NaN and zero overlap among active balls
+      const active = engine.getBalls().filter((b) => !b.pocketed);
+      for (const ball of engine.getBalls()) {
+        expect(Number.isFinite(ball.position.x)).toBe(true);
+        expect(Number.isFinite(ball.position.y)).toBe(true);
+        expect(Number.isFinite(ball.position.z)).toBe(true);
+        expect(Number.isFinite(lengthVec3(ball.velocity))).toBe(true);
+        expect(Number.isFinite(lengthVec3(ball.angularVelocity))).toBe(true);
+      }
+      for (let i = 0; i < active.length; i++) {
+        for (let j = i + 1; j < active.length; j++) {
+          const dist = Math.hypot(
+            active[i].position.x - active[j].position.x,
+            active[i].position.y - active[j].position.y
+          );
+          expect(dist).toBeGreaterThanOrEqual(2 * R - 1e-5);
         }
       }
     }

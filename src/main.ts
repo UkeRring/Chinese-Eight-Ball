@@ -271,9 +271,36 @@ function bootstrap(): void {
   // =========================================================================
   // Application State
   // =========================================================================
-  const matchSession = createInitialSession(0.88);
+  const matchSession = createInitialSession(0.95);
   const labSession = createInitialSession(0.4);
   let labInitialized = false;
+  // Match defaults to arcade zero-deflection ('锁线直瞄', 1-click toggle to '真实让点' right on the tip card!)
+  let matchRealisticSpinMode = false;
+
+  const applyMatchSpinDeflectionMode = (realistic: boolean, announce = false): void => {
+    matchRealisticSpinMode = realistic;
+    matchEngine.config.enableSquirt = realistic;
+    matchEngine.config.ballBallFriction = realistic
+      ? DEFAULT_PHYSICS_CONFIG.ballBallFriction
+      : 0;
+    // Fix P0-2: Zero elevated-cue swerve in '锁线直瞄' so frozen/near-rail side spin never curves ±34°!
+    matchEngine.config.swerveScale = realistic
+      ? DEFAULT_PHYSICS_CONFIG.swerveScale
+      : 0;
+    matchPanel.setSpinDeflectionMode(realistic);
+    if (appMode === 'match') {
+      tipSelector.setSpinMode(realistic, true);
+    }
+    if (announce) {
+      showTemporaryBanner(
+        realistic
+          ? '已切换为【真实让点】：左/右塞带真实偏移(Squirt)、推挤(SIT)与抬杆弧线'
+          : '已切换为【锁线直瞄】：锁线后调高低杆/左右塞绝不偏杆，旋转仅作用于撞后走位',
+        2400
+      );
+    }
+    markDirty();
+  };
 
   const activeEngine = (): BilliardPhysicsEngine =>
     appMode === 'match' ? matchEngine : labEngine;
@@ -724,16 +751,16 @@ function bootstrap(): void {
       matchSession.aimAngle = 0;
       matchSession.aimLocked = false;
       matchSession.tipOffset = { a: 0, b: 0 };
-      matchSession.sliderPower = 0.88;
+      matchSession.sliderPower = 0.95;
       matchSession.trails = new Map();
       matchPanel.setPower(matchSession.sliderPower, matchEngine.config.maxCueSpeed);
       if (appMode === 'match') {
         tipSelector.setTipOffset(matchSession.tipOffset);
       }
     } else if (choice === 'accept') {
-      // Fix P1-10: accepting break foul transitions to normal shots, drop break power 88% -> 45%
-      if (matchSession.sliderPower > 0.6) {
-        matchSession.sliderPower = 0.45;
+      // Fix P1-10: accepting break foul transitions to normal shots, drop break power -> 55%
+      if (matchSession.sliderPower > 0.65) {
+        matchSession.sliderPower = 0.55;
         matchPanel.setPower(matchSession.sliderPower, matchEngine.config.maxCueSpeed);
       }
       if (matchEngine.getCueBall()?.pocketed) {
@@ -760,7 +787,7 @@ function bootstrap(): void {
       matchSession.aimAngle = 0;
       matchSession.aimLocked = false;
       matchSession.tipOffset = { a: 0, b: 0 };
-      matchSession.sliderPower = 0.88;
+      matchSession.sliderPower = 0.95;
       matchSession.trails = new Map();
       matchPanel.setPower(matchSession.sliderPower, matchEngine.config.maxCueSpeed);
       if (appMode === 'match') {
@@ -780,8 +807,8 @@ function bootstrap(): void {
       if (matchEngine.getCueBall()?.pocketed) {
         respotCueBallForMatch();
       }
-      if (matchSession.sliderPower > 0.6) {
-        matchSession.sliderPower = 0.45;
+      if (matchSession.sliderPower > 0.65) {
+        matchSession.sliderPower = 0.55;
         matchPanel.setPower(matchSession.sliderPower, matchEngine.config.maxCueSpeed);
       }
     }
@@ -912,7 +939,7 @@ function bootstrap(): void {
     matchSession.aimAngle = 0;
     matchSession.aimLocked = false;
     matchSession.tipOffset = { a: 0, b: 0 };
-    matchSession.sliderPower = 0.88;
+    matchSession.sliderPower = 0.95;
     matchSession.wasMoving = false;
     matchSession.trails = new Map();
     matchSession.comparisonTrails = null;
@@ -1096,17 +1123,7 @@ function bootstrap(): void {
         scheduleFrame();
       },
       onSpinDeflectionModeChange: (realistic) => {
-        matchEngine.config.enableSquirt = realistic;
-        matchEngine.config.ballBallFriction = realistic
-          ? DEFAULT_PHYSICS_CONFIG.ballBallFriction
-          : 0;
-        showTemporaryBanner(
-          realistic
-            ? '已切换为【真实让点】：左/右塞带真实偏移与推挤，看预测线微调'
-            : '已切换为【锁线直瞄】：锁线后调高低杆/左右塞不再改变进球方向',
-          2400
-        );
-        markDirty();
+        applyMatchSpinDeflectionMode(realistic, true);
       },
       onOpponentModeChange: (mode) => {
         opponentMode = mode;
@@ -1236,6 +1253,11 @@ function bootstrap(): void {
       refreshCueConstraint();
       markDirty();
     },
+    onSpinModeChange: (realistic) => {
+      if (appMode === 'match') {
+        applyMatchSpinDeflectionMode(realistic, true);
+      }
+    },
   });
 
   // =========================================================================
@@ -1280,12 +1302,14 @@ function bootstrap(): void {
       matchPanel.setPower(matchSession.sliderPower, matchEngine.config.maxCueSpeed);
       matchPanel.setAimGuideMode(aimGuideMode);
       tipSelector.setTipOffset(matchSession.tipOffset);
+      tipSelector.setSpinMode(matchRealisticSpinMode, true);
       // If match balls were still rolling when we left, tick() will seamlessly finish & evaluate them!
       if (matchEngine.isAtRest() && !matchSession.wasMoving) {
         maybeScheduleAITurn();
       }
     } else {
       labPanel.tipMountEl.append(tipHostEl);
+      tipSelector.setSpinMode(true, false);
       if (!labInitialized) {
         loadScenario(activeScenario.id);
       } else {
@@ -1421,7 +1445,8 @@ function bootstrap(): void {
   // =========================================================================
   const tick = (now: number): void => {
     rafId = null;
-    const frameDt = Math.min((now - lastFrameTime) / 1000, 0.05);
+    // Fix P2-1: Non-negative frameDt guard against Safari/WebKit first-frame timestamp skew
+    const frameDt = Math.max(0, Math.min((now - lastFrameTime) / 1000, 0.05));
     lastFrameTime = now;
 
     const engine = activeEngine();
@@ -1462,7 +1487,7 @@ function bootstrap(): void {
             respotCueBallForMatch();
           }
           if (matchState.phase === 'playing' && matchState.turnCount === 2) {
-            matchSession.sliderPower = 0.45;
+            matchSession.sliderPower = 0.55;
             matchPanel.setPower(matchSession.sliderPower, matchEngine.config.maxCueSpeed);
           }
 
@@ -1551,14 +1576,16 @@ function bootstrap(): void {
       if (now - lastPreviewComputeAt >= 28) {
         lastPreviewComputeAt = now;
         previewDirty = false;
-        // When actively pulling the power bar, preview at exact live chargePower;
-        // when aiming idle in Match mode, use at least 55% preview power so full-table long
-        // pots and 1-rail bank shots (翻袋) always reach all the way to the pocket!
-        const effectivePower = isCharging
-          ? Math.max(POWER_GAUGE_CANCEL_THRESHOLD, chargePower)
-          : appMode === 'match'
-            ? Math.max(0.55, session.sliderPower)
-            : Math.max(0.22, session.sliderPower);
+        // Fix P1-2:
+        // 1) While pointer is still inside the top cancel band (< 2.5%), keep showing the
+        //    existing aiming trajectory smoothly instead of collapsing it to a 5cm stub!
+        // 2) Once dragged past the cancel band, track exact live chargePower.
+        // 3) When idle, faithfully follow session.sliderPower (>= 12%) so sliding the sidebar
+        //    power slider down to 18% or 35% updates the live preview cleanly!
+        const activelyPulled = isCharging && chargePower >= POWER_GAUGE_CANCEL_THRESHOLD;
+        const effectivePower = activelyPulled
+          ? chargePower
+          : Math.max(0.12, session.sliderPower);
         cachedTrajectoryPreview = simulateShotTrajectoryPreview(
           engine.getBalls(),
           {
@@ -1687,6 +1714,7 @@ function bootstrap(): void {
 
   // Initialize Match Mode cleanly after all controllers & tick() are ready
   syncGlobalAudioUi();
+  applyMatchSpinDeflectionMode(matchRealisticSpinMode, false);
   matchPanel.setOpponentConfig(opponentMode, aiDifficulty);
   matchPanel.setShowTrails(matchShowTrails);
   matchPanel.setAimGuideMode(aimGuideMode);

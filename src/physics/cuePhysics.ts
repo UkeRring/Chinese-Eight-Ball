@@ -27,29 +27,45 @@ const MAX_TIP_R2 = 0.99;
 const SEARCH_MAX_R2 = 0.985;
 const TIP_SOFT_KNEE_START = 0.45;
 const TIP_SOFT_KNEE_SPAN = 0.16;
+const MAX_PHYSICAL_TIP_RADIUS = 0.76;
+
+function softKneeAxis(u: number): number {
+  const absU = Math.abs(u);
+  if (absU <= TIP_SOFT_KNEE_START) {
+    return u;
+  }
+  const compressed =
+    TIP_SOFT_KNEE_START +
+    TIP_SOFT_KNEE_SPAN * Math.tanh((absU - TIP_SOFT_KNEE_START) / TIP_SOFT_KNEE_SPAN);
+  return u < 0 ? -compressed : compressed;
+}
 
 /**
- * C1-smooth radial soft-knee mapping from UI tip offset (playable up to 0.85R)
+ * C1-smooth per-axis soft-knee mapping from UI tip offset (playable up to 0.85R)
  * to physical cue-ball contact offset:
- * - Identity for r <= 0.45 so natural roll (b = +0.40R) and standard shots stay exact.
- * - Smooth tanh compression for r > 0.45:
- *     r_phys = 0.45 + 0.16 * tanh((r - 0.45) / 0.16)
+ * - Identity for |u| <= 0.45 on each axis so natural roll (b = +0.40R) and standard shots stay exact.
+ * - Independent per-axis tanh compression for |u| > 0.45:
+ *     u_phys = sign(u) * (0.45 + 0.16 * tanh((|u| - 0.45) / 0.16))
  *   mapping 0.60 -> 0.567 and 0.85 -> 0.608 (pro max R*omega/v ≈ 1.52).
+ * - Horizontal English (a) and vertical follow/draw (b) are decoupled so adjusting b never
+ *   shifts a_phys or the squirt angle. Only if hypot(a_phys, b_phys) exceeds 0.76 is b_phys
+ *   clamped while preserving a_phys exactly.
  */
 export function mapUiTipOffsetToPhysical(
   tip: TipOffsetNormalized
 ): TipOffsetNormalized {
   const a = Number.isFinite(tip.a) ? tip.a : 0;
   const b = Number.isFinite(tip.b) ? tip.b : 0;
-  const r = Math.hypot(a, b);
-  if (r <= TIP_SOFT_KNEE_START) {
-    return { a, b };
+  const aPhys = softKneeAxis(a);
+  let bPhys = softKneeAxis(b);
+
+  const maxR2 = MAX_PHYSICAL_TIP_RADIUS * MAX_PHYSICAL_TIP_RADIUS;
+  if (aPhys * aPhys + bPhys * bPhys > maxR2) {
+    const maxB = Math.sqrt(Math.max(0, maxR2 - aPhys * aPhys));
+    bPhys = clamp(bPhys, -maxB, maxB);
   }
-  const rPhys =
-    TIP_SOFT_KNEE_START +
-    TIP_SOFT_KNEE_SPAN * Math.tanh((r - TIP_SOFT_KNEE_START) / TIP_SOFT_KNEE_SPAN);
-  const scale = rPhys / r;
-  return { a: a * scale, b: b * scale };
+
+  return { a: aPhys, b: bPhys };
 }
 
 /**

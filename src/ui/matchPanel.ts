@@ -344,7 +344,6 @@ export class MatchControlsPanel {
   // Top bar scoreboard elements
   private readonly playerBadges: Record<PlayerId, PlayerBadgeRefs>;
   private readonly centerStatusChipEl: HTMLSpanElement;
-  private readonly topBarAudioBtn: HTMLButtonElement;
 
   // Sidebar: Match Status & Decisions
   private readonly turnBadgeEl: HTMLSpanElement;
@@ -453,22 +452,7 @@ export class MatchControlsPanel {
     newMatchBtn.addEventListener('click', onNewMatch);
     this.cleanups.push(() => newMatchBtn.removeEventListener('click', onNewMatch));
 
-    const audioBtn = document.createElement('button');
-    audioBtn.type = 'button';
-    audioBtn.className = 'action-btn action-btn-toggle match-audio-btn';
-    audioBtn.dataset.action = 'toggle-mute';
-    audioBtn.setAttribute('aria-pressed', 'false');
-    audioBtn.textContent = '🔊 音效';
-    const onTopAudioToggle = (): void => {
-      this.muted = !this.muted;
-      this.syncAudioUI();
-      this.callbacks.onToggleMute(this.muted);
-    };
-    audioBtn.addEventListener('click', onTopAudioToggle);
-    this.cleanups.push(() => audioBtn.removeEventListener('click', onTopAudioToggle));
-    this.topBarAudioBtn = audioBtn;
-
-    actionsEl.append(newMatchBtn, audioBtn);
+    actionsEl.append(newMatchBtn);
     strip.append(scoreboard, actionsEl);
     mounts.topBarEl.append(strip);
     this.topBarNodes.push(strip);
@@ -1020,7 +1004,7 @@ export class MatchControlsPanel {
 
     // Apply clean initial UI state
     this.setAimGuideMode('pro-tangent');
-    this.setSpinDeflectionMode(true);
+    this.setSpinDeflectionMode(false);
     this.setOpponentConfig(this.opponentMode, this.aiDifficulty);
     this.setAudioState(this.muted, this.volume);
     this.setPower(this.powerNormalized, this.maxCueSpeed);
@@ -1529,12 +1513,6 @@ export class MatchControlsPanel {
 
   private syncAudioUI(): void {
     const pct = Math.round(this.volume * 100);
-
-    setTextIfChanged(this.topBarAudioBtn, this.muted ? '🔇 音效' : '🔊 音效');
-    this.topBarAudioBtn.classList.toggle('is-muted', this.muted);
-    this.topBarAudioBtn.dataset.muted = this.muted ? 'true' : 'false';
-    this.topBarAudioBtn.setAttribute('aria-pressed', this.muted ? 'true' : 'false');
-    this.topBarAudioBtn.title = this.muted ? '当前已静音，点击开启音效' : '点击静音';
 
     if (this.sidebarMuteCheckbox.checked !== this.muted) {
       this.sidebarMuteCheckbox.checked = this.muted;

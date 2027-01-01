@@ -1,9 +1,11 @@
 import type { PhysicsConfig } from '../config/physicsConfig.js';
-import { clamp, type Vec3 } from './math.js';
+import { clamp, integrateQuat, type Vec3 } from './math.js';
 import type {
   BallState,
+  CushionId,
   CushionSegment,
   JawArc,
+  PocketId,
   PocketZone,
   TableGeometry,
 } from './types.js';
@@ -623,4 +625,722 @@ export function resolveRestingOverlaps(
       break;
     }
   }
+}
+
+export const CLUSTER_PROXIMITY_MARGIN = 0.0012;
+export const CLUSTER_MIN_SIZE = 3;
+export const CLUSTER_MIN_CLOSING_SPEED = 0.4;
+
+const HERTZ_CONTACT_STIFFNESS = 3.2e9; // N/m^1.5 (phenolic Aramith balls, Tc ~120-160 us)
+const CLUSTER_BASE_MICROSTEP_SEC = 6e-6;
+const CLUSTER_SOFT_MAX_DURATION_SEC = 0.00075;
+const CLUSTER_HARD_MAX_DURATION_SEC = 0.00105;
+const CLUSTER_IMMINENT_GAP_M = 0.0004;
+const CLUSTER_IMMINENT_SPEED_MPS = 0.03;
+
+export type ClusterSubEvent =
+  | {
+      type: 'ball-ball';
+      timeOffset: number;
+      ballA: number;
+      ballB: number;
+      impactSpeed: number;
+      contactPoint: Vec3;
+    }
+  | {
+      type: 'ball-cushion';
+      timeOffset: number;
+      ballId: number;
+      cushionId: CushionId;
+      impactSpeed: number;
+      contactPoint: Vec3;
+    }
+  | {
+      type: 'ball-jaw';
+      timeOffset: number;
+      ballId: number;
+      pocketId: PocketId;
+      impactSpeed: number;
+      contactPoint: Vec3;
+    }
+  | {
+      type: 'ball-pocket';
+      timeOffset: number;
+      ballId: number;
+      pocketId: PocketId;
+      entrySpeed: number;
+    };
+
+export interface ClusterResolutionResult {
+  /** Simulated elastic-wave burst duration (s) */
+  duration: number;
+  /** Number of Hertzian microsteps executed */
+  steps: number;
+  /** Chronological collision/pocket events recorded during the burst (trigger pair first) */
+  events: ClusterSubEvent[];
+}
+
+/**
+ * Finds the connected contact component of active (non-pocketed) balls containing
+ * `seedIndexA` and `seedIndexB`, where an edge exists whenever center distance
+ * `<= 2 * radius + proximityMargin`.
+ */
+export function findConnectedContactCluster(
+  balls: readonly BallState[],
+  seedIndexA: number,
+  seedIndexB: number,
+  radius: number,
+  proximityMargin = CLUSTER_PROXIMITY_MARGIN
+): number[] {
+  const n = balls.length;
+  if (
+    radius <= 0 ||
+    seedIndexA < 0 ||
+    seedIndexA >= n ||
+    seedIndexB < 0 ||
+    seedIndexB >= n
+  ) {
+    return [];
+  }
+
+  const maxDist = 2 * radius + Math.max(0, proximityMargin);
+  const maxDistSq = maxDist * maxDist;
+  const visited = new Uint8Array(n);
+  const queue: number[] = [];
+
+  if (!balls[seedIndexA].pocketed) {
+    visited[seedIndexA] = 1;
+    queue.push(seedIndexA);
+  }
+  if (!balls[seedIndexB].pocketed && !visited[seedIndexB]) {
+    visited[seedIndexB] = 1;
+    queue.push(seedIndexB);
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const idx = queue[head++];
+    const bA = balls[idx];
+    const px = bA.position.x;
+    const py = bA.position.y;
+
+    for (let j = 0; j < n; j++) {
+      if (visited[j]) continue;
+      const bB = balls[j];
+      if (bB.pocketed) continue;
+      const dx = bB.position.x - px;
+      const dy = bB.position.y - py;
+      if (dx * dx + dy * dy <= maxDistSq) {
+        visited[j] = 1;
+        queue.push(j);
+      }
+    }
+  }
+
+  return queue;
+}
+
+/**
+ * Resolves a dense multi-ball contact cluster simultaneously using a Velocity-Verlet
+ * Hertzian / Hunt-Crossley elastic-wave integrator with Coulomb-bounded tangential
+ * spin/throw friction and strict energy dissipation (ΔKE <= 0).
+ *
+ * Hunt-Crossley normal force for overlap δ = 2R - dist > 0:
+ *   F_n = max(0, k_H * δ^(3/2) * (1 + α_HC * v_rel_n))
+ * where α_HC = 3 * (1 - e_bb) / (2 * max(0.5, v_impact_cluster)),
+ * guaranteeing zero tensile stickiness, smooth force at δ = 0, and strict dissipation.
+ */
+export function resolveMultiBallElasticCluster(
+  balls: BallState[],
+  clusterIndices: readonly number[],
+  triggerIndexA: number,
+  triggerIndexB: number,
+  geometry: TableGeometry,
+  mass: number,
+  radius: number,
+  config: PhysicsConfig,
+  cushionNoseHeight = 1.27 * radius
+): ClusterResolutionResult {
+  const count = clusterIndices.length;
+  if (count < 2 || mass <= 0 || radius <= 0) {
+    return { duration: 0, steps: 0, events: [] };
+  }
+
+  const twoR = 2 * radius;
+  const twoRSq = twoR * twoR;
+  const invMass = 1 / mass;
+  const inertia = 0.4 * mass * radius * radius;
+  const spinFactor = 5 / (2 * mass * radius);
+
+  const restitution = clamp(config.ballBallRestitution, 0, 1);
+  const friction = Math.max(0, config.ballBallFriction);
+
+  // Compute initial cluster KE, bounding box, and initial angular velocities
+  let keBefore = 0;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  const omegaBeforeX = new Float64Array(count);
+  const omegaBeforeY = new Float64Array(count);
+  const omegaBeforeZ = new Float64Array(count);
+  let localTriggerA = -1;
+  let localTriggerB = -1;
+
+  for (let i = 0; i < count; i++) {
+    const idx = clusterIndices[i];
+    if (idx === triggerIndexA) localTriggerA = i;
+    if (idx === triggerIndexB) localTriggerB = i;
+
+    const b = balls[idx];
+    if (b.pocketed) continue;
+
+    keBefore +=
+      0.5 * mass * (b.velocity.x * b.velocity.x + b.velocity.y * b.velocity.y) +
+      0.5 *
+        inertia *
+        (b.angularVelocity.x * b.angularVelocity.x +
+          b.angularVelocity.y * b.angularVelocity.y +
+          b.angularVelocity.z * b.angularVelocity.z);
+
+    omegaBeforeX[i] = b.angularVelocity.x;
+    omegaBeforeY[i] = b.angularVelocity.y;
+    omegaBeforeZ[i] = b.angularVelocity.z;
+
+    if (b.position.x < minX) minX = b.position.x;
+    if (b.position.x > maxX) maxX = b.position.x;
+    if (b.position.y < minY) minY = b.position.y;
+    if (b.position.y > maxY) maxY = b.position.y;
+  }
+
+  // Determine peak closing speed entering the cluster for Hunt-Crossley α_HC calibration
+  let vImpactCluster = 0;
+  const impactScanSq = (twoR + 0.002) * (twoR + 0.002);
+  for (let i = 0; i < count; i++) {
+    const bi = balls[clusterIndices[i]];
+    if (bi.pocketed) continue;
+    for (let j = i + 1; j < count; j++) {
+      const bj = balls[clusterIndices[j]];
+      if (bj.pocketed) continue;
+      const dx = bj.position.x - bi.position.x;
+      const dy = bj.position.y - bi.position.y;
+      const distSq = dx * dx + dy * dy;
+      if (distSq <= impactScanSq && distSq > 1e-18) {
+        const dist = Math.sqrt(distSq);
+        const vn =
+          ((bi.velocity.x - bj.velocity.x) * dx +
+            (bi.velocity.y - bj.velocity.y) * dy) /
+          dist;
+        if (vn > vImpactCluster) {
+          vImpactCluster = vn;
+        }
+      }
+    }
+  }
+
+  const kH = HERTZ_CONTACT_STIFFNESS;
+  const alphaHC = (3 * (1 - restitution)) / (2 * Math.max(0.5, vImpactCluster));
+
+  // Stability-adapted Hertzian microstep (ensures ω_max * h <= 0.35 even at extreme speeds)
+  const vRef = Math.max(1.0, vImpactCluster);
+  const mStar = 0.5 * mass;
+  const estDeltaMax = Math.pow((5 * mStar * vRef * vRef) / (4 * kH), 0.4);
+  const estKLin = 1.5 * kH * Math.sqrt(Math.max(1e-8, estDeltaMax));
+  const estOmegaMax = Math.sqrt((6 * estKLin) / mass);
+  const h = Math.min(CLUSTER_BASE_MICROSTEP_SEC, 0.35 / Math.max(1, estOmegaMax));
+  const halfH = 0.5 * h;
+  const softMaxSteps = Math.max(1, Math.ceil(CLUSTER_SOFT_MAX_DURATION_SEC / h));
+  const hardMaxSteps = Math.max(
+    softMaxSteps,
+    Math.ceil(CLUSTER_HARD_MAX_DURATION_SEC / h)
+  );
+
+  // Pre-filter nearby rails, jaws, and pockets (usually all empty for open-table racks)
+  const margin = radius + 0.025;
+  const nearbyCushions: CushionSegment[] = [];
+  for (let c = 0; c < geometry.cushions.length; c++) {
+    const cushion = geometry.cushions[c];
+    const cMinX = Math.min(cushion.start.x, cushion.end.x) - margin;
+    const cMaxX = Math.max(cushion.start.x, cushion.end.x) + margin;
+    const cMinY = Math.min(cushion.start.y, cushion.end.y) - margin;
+    const cMaxY = Math.max(cushion.start.y, cushion.end.y) + margin;
+    if (maxX >= cMinX && minX <= cMaxX && maxY >= cMinY && minY <= cMaxY) {
+      nearbyCushions.push(cushion);
+    }
+  }
+
+  const nearbyJaws: JawArc[] = [];
+  for (let j = 0; j < geometry.jaws.length; j++) {
+    const jaw = geometry.jaws[j];
+    const jPad = margin + jaw.radius;
+    if (
+      jaw.center.x >= minX - jPad &&
+      jaw.center.x <= maxX + jPad &&
+      jaw.center.y >= minY - jPad &&
+      jaw.center.y <= maxY + jPad
+    ) {
+      nearbyJaws.push(jaw);
+    }
+  }
+
+  const nearbyPockets: PocketZone[] = [];
+  for (let p = 0; p < geometry.pockets.length; p++) {
+    const pocket = geometry.pockets[p];
+    const pPad = margin + pocket.dropRadius;
+    if (
+      pocket.center.x >= minX - pPad &&
+      pocket.center.x <= maxX + pPad &&
+      pocket.center.y >= minY - pPad &&
+      pocket.center.y <= maxY + pPad
+    ) {
+      nearbyPockets.push(pocket);
+    }
+  }
+  const hasBoundaryChecks =
+    nearbyCushions.length > 0 || nearbyJaws.length > 0 || nearbyPockets.length > 0;
+
+  const events: ClusterSubEvent[] = [];
+  const pairEventIdx = new Int32Array(count * count).fill(-1);
+
+  // Record the triggering pair first at timeOffset = 0 so firstBallHitId stays exact
+  if (localTriggerA >= 0 && localTriggerB >= 0 && localTriggerA !== localTriggerB) {
+    const bA = balls[triggerIndexA];
+    const bB = balls[triggerIndexB];
+    const dx = bB.position.x - bA.position.x;
+    const dy = bB.position.y - bA.position.y;
+    const dist = Math.hypot(dx, dy);
+    const triggerSpeed =
+      dist > 1e-9
+        ? Math.max(
+            0,
+            ((bA.velocity.x - bB.velocity.x) * dx +
+              (bA.velocity.y - bB.velocity.y) * dy) /
+              dist
+          )
+        : 0;
+    const lo = Math.min(localTriggerA, localTriggerB);
+    const hi = Math.max(localTriggerA, localTriggerB);
+    pairEventIdx[lo * count + hi] = events.length;
+    events.push({
+      type: 'ball-ball',
+      timeOffset: 0,
+      ballA: bA.id,
+      ballB: bB.id,
+      impactSpeed: triggerSpeed,
+      contactPoint: {
+        x: 0.5 * (bA.position.x + bB.position.x),
+        y: 0.5 * (bA.position.y + bB.position.y),
+        z: 0.5 * (bA.position.z + bB.position.z),
+      },
+    });
+  }
+
+  const maxPairs = (count * (count - 1)) >> 1;
+  const ax = new Float64Array(count);
+  const ay = new Float64Array(count);
+  const activePairI = new Int32Array(maxPairs);
+  const activePairJ = new Int32Array(maxPairs);
+  const activePairNx = new Float64Array(maxPairs);
+  const activePairNy = new Float64Array(maxPairs);
+  const activePairFn = new Float64Array(maxPairs);
+  const prevPosX = hasBoundaryChecks ? new Float64Array(count) : null;
+  const prevPosY = hasBoundaryChecks ? new Float64Array(count) : null;
+
+  let activePairCount = 0;
+  let anyOverlap = false;
+
+  const evaluateNormalForces = (timeOffset: number, recordEvents: boolean): void => {
+    ax.fill(0);
+    ay.fill(0);
+    activePairCount = 0;
+    anyOverlap = false;
+
+    for (let i = 0; i < count; i++) {
+      const bi = balls[clusterIndices[i]];
+      if (bi.pocketed) continue;
+
+      for (let j = i + 1; j < count; j++) {
+        const bj = balls[clusterIndices[j]];
+        if (bj.pocketed) continue;
+
+        const dx = bj.position.x - bi.position.x;
+        const dy = bj.position.y - bi.position.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq >= twoRSq) continue;
+
+        const dist = Math.sqrt(distSq);
+        if (dist < 1e-9) continue;
+        const delta = twoR - dist;
+        if (delta <= 0) continue;
+
+        anyOverlap = true;
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const vRelN =
+          (bi.velocity.x - bj.velocity.x) * nx +
+          (bi.velocity.y - bj.velocity.y) * ny;
+
+        const fElastic = kH * delta * Math.sqrt(delta);
+        const dampFactor = 1 + alphaHC * vRelN;
+        const fn = dampFactor > 0 ? fElastic * dampFactor : 0;
+
+        if (fn > 0) {
+          const aMag = fn * invMass;
+          ax[i] -= aMag * nx;
+          ay[i] -= aMag * ny;
+          ax[j] += aMag * nx;
+          ay[j] += aMag * ny;
+
+          activePairI[activePairCount] = i;
+          activePairJ[activePairCount] = j;
+          activePairNx[activePairCount] = nx;
+          activePairNy[activePairCount] = ny;
+          activePairFn[activePairCount] = fn;
+          activePairCount++;
+        }
+
+        if (recordEvents && vRelN > 0.02) {
+          const key = i * count + j;
+          const existingIdx = pairEventIdx[key];
+          if (existingIdx === -1) {
+            pairEventIdx[key] = events.length;
+            events.push({
+              type: 'ball-ball',
+              timeOffset,
+              ballA: bi.id,
+              ballB: bj.id,
+              impactSpeed: vRelN,
+              contactPoint: {
+                x: 0.5 * (bi.position.x + bj.position.x),
+                y: 0.5 * (bi.position.y + bj.position.y),
+                z: 0.5 * (bi.position.z + bj.position.z),
+              },
+            });
+          } else {
+            const ev = events[existingIdx];
+            if (ev.type === 'ball-ball' && vRelN > ev.impactSpeed) {
+              ev.impactSpeed = vRelN;
+            }
+          }
+        }
+      }
+    }
+  };
+
+  evaluateNormalForces(0, false);
+
+  const imminentDistSq =
+    (twoR + CLUSTER_IMMINENT_GAP_M) * (twoR + CLUSTER_IMMINENT_GAP_M);
+  let stepsUsed = 0;
+  let separatedSteps = 0;
+
+  for (let step = 0; step < hardMaxSteps; step++) {
+    stepsUsed = step + 1;
+    const stepTime = stepsUsed * h;
+
+    // 1. Velocity-Verlet first half-kick & position drift
+    for (let i = 0; i < count; i++) {
+      const b = balls[clusterIndices[i]];
+      if (b.pocketed) continue;
+      if (prevPosX && prevPosY) {
+        prevPosX[i] = b.position.x;
+        prevPosY[i] = b.position.y;
+      }
+      b.velocity.x += halfH * ax[i];
+      b.velocity.y += halfH * ay[i];
+      b.position.x += h * b.velocity.x;
+      b.position.y += h * b.velocity.y;
+    }
+
+    // 2. Recompute Hertzian + Hunt-Crossley normal forces at updated positions & half-step velocities
+    evaluateNormalForces(stepTime, true);
+
+    // 3. Velocity-Verlet second half-kick
+    for (let i = 0; i < count; i++) {
+      const b = balls[clusterIndices[i]];
+      if (b.pocketed) continue;
+      b.velocity.x += halfH * ax[i];
+      b.velocity.y += halfH * ay[i];
+      b.velocity.z = 0;
+    }
+
+    // 4. Strictly-dissipative Coulomb-bounded tangential friction micro-impulses (throw & spin transfer)
+    if (friction > 0 && activePairCount > 0) {
+      for (let p = 0; p < activePairCount; p++) {
+        const bi = balls[clusterIndices[activePairI[p]]];
+        const bj = balls[clusterIndices[activePairJ[p]]];
+        if (bi.pocketed || bj.pocketed) continue;
+
+        const nx = activePairNx[p];
+        const ny = activePairNy[p];
+        const tx = -ny;
+        const ty = nx;
+        const maxJf = friction * activePairFn[p] * h;
+        if (maxJf <= 1e-18) continue;
+
+        const relVx = bi.velocity.x - bj.velocity.x;
+        const relVy = bi.velocity.y - bj.velocity.y;
+        const vRelT =
+          relVx * tx +
+          relVy * ty +
+          radius * (bi.angularVelocity.z + bj.angularVelocity.z);
+        const jtStick = (mass / 7) * vRelT;
+        const jt = clamp(jtStick, -maxJf, maxJf);
+
+        const dVx = jt * tx * invMass;
+        const dVy = jt * ty * invMass;
+        bi.velocity.x -= dVx;
+        bi.velocity.y -= dVy;
+        bj.velocity.x += dVx;
+        bj.velocity.y += dVy;
+
+        const dOmegaZ = -spinFactor * jt;
+        bi.angularVelocity.z += dOmegaZ;
+        bj.angularVelocity.z += dOmegaZ;
+
+        const remFrictionSq = maxJf * maxJf - jt * jt;
+        if (remFrictionSq > 1e-24) {
+          const maxJz = Math.sqrt(remFrictionSq);
+          const omegaIt =
+            bi.angularVelocity.x * tx + bi.angularVelocity.y * ty;
+          const omegaJt =
+            bj.angularVelocity.x * tx + bj.angularVelocity.y * ty;
+          const vRelZ = -radius * (omegaIt + omegaJt);
+          const jzStick = (mass / 5) * vRelZ;
+          const jz = clamp(jzStick, -maxJz, maxJz);
+          const dOmegaT = spinFactor * jz;
+          bi.angularVelocity.x += dOmegaT * tx;
+          bi.angularVelocity.y += dOmegaT * ty;
+          bj.angularVelocity.x += dOmegaT * tx;
+          bj.angularVelocity.y += dOmegaT * ty;
+        }
+      }
+    }
+
+    // 5. Cushion, jaw, and pocket checks for clusters near table boundaries
+    if (hasBoundaryChecks && prevPosX && prevPosY) {
+      for (let i = 0; i < count; i++) {
+        const ball = balls[clusterIndices[i]];
+        if (ball.pocketed) continue;
+
+        for (let cIdx = 0; cIdx < nearbyCushions.length; cIdx++) {
+          const cushion = nearbyCushions[cIdx];
+          const segX = cushion.end.x - cushion.start.x;
+          const segY = cushion.end.y - cushion.start.y;
+          const segLenSq = segX * segX + segY * segY;
+          if (segLenSq <= 1e-18) continue;
+          const proj =
+            (ball.position.x - cushion.start.x) * segX +
+            (ball.position.y - cushion.start.y) * segY;
+          if (proj < 0 || proj > segLenSq) continue;
+
+          const nLen = Math.hypot(cushion.normal.x, cushion.normal.y);
+          if (nLen <= 1e-12) continue;
+          const nx = cushion.normal.x / nLen;
+          const ny = cushion.normal.y / nLen;
+          const dist =
+            (ball.position.x - cushion.start.x) * nx +
+            (ball.position.y - cushion.start.y) * ny;
+          if (dist < radius && dist >= -radius * 0.5) {
+            const hit = resolveBallCushionCollision(
+              ball,
+              cushion.normal,
+              radius - dist,
+              mass,
+              radius,
+              config,
+              cushionNoseHeight
+            );
+            if (hit) {
+              events.push({
+                type: 'ball-cushion',
+                timeOffset: stepTime,
+                ballId: ball.id,
+                cushionId: cushion.id,
+                impactSpeed: hit.impactSpeed,
+                contactPoint: hit.contactPoint,
+              });
+            }
+          }
+        }
+
+        for (let jIdx = 0; jIdx < nearbyJaws.length; jIdx++) {
+          const jaw = nearbyJaws[jIdx];
+          const dx = ball.position.x - jaw.center.x;
+          const dy = ball.position.y - jaw.center.y;
+          const rSum = radius + jaw.radius;
+          const distSq = dx * dx + dy * dy;
+          if (distSq < rSum * rSum && distSq > 1e-18) {
+            const dist = Math.sqrt(distSq);
+            const normal: Vec3 = { x: dx / dist, y: dy / dist, z: 0 };
+            const hit = resolveBallCushionCollision(
+              ball,
+              normal,
+              rSum - dist,
+              mass,
+              radius,
+              config,
+              cushionNoseHeight
+            );
+            if (hit) {
+              events.push({
+                type: 'ball-jaw',
+                timeOffset: stepTime,
+                ballId: ball.id,
+                pocketId: jaw.pocketId,
+                impactSpeed: hit.impactSpeed,
+                contactPoint: hit.contactPoint,
+              });
+            }
+          }
+        }
+
+        if (nearbyPockets.length > 0) {
+          const speed = Math.hypot(ball.velocity.x, ball.velocity.y);
+          const pocket = checkBallPocketDrop(
+            { x: prevPosX[i], y: prevPosY[i], z: ball.position.z },
+            ball.position,
+            geometry
+          );
+          if (pocket) {
+            ball.pocketed = true;
+            ball.pocketId = pocket.id;
+            ball.velocity.x = 0;
+            ball.velocity.y = 0;
+            ball.velocity.z = 0;
+            ball.angularVelocity.x = 0;
+            ball.angularVelocity.y = 0;
+            ball.angularVelocity.z = 0;
+            ball.motionMode = 'stationary';
+            events.push({
+              type: 'ball-pocket',
+              timeOffset: stepTime,
+              ballId: ball.id,
+              pocketId: pocket.id,
+              entrySpeed: speed,
+            });
+          }
+        }
+      }
+    }
+
+    // 6. Early exit once all cluster pairs are separated and no close pair is closing
+    if (!anyOverlap) {
+      if (stepsUsed >= softMaxSteps) {
+        break;
+      }
+      let anyImminent = false;
+      for (let i = 0; i < count && !anyImminent; i++) {
+        const bi = balls[clusterIndices[i]];
+        if (bi.pocketed) continue;
+        for (let j = i + 1; j < count; j++) {
+          const bj = balls[clusterIndices[j]];
+          if (bj.pocketed) continue;
+          const dx = bj.position.x - bi.position.x;
+          const dy = bj.position.y - bi.position.y;
+          const distSq = dx * dx + dy * dy;
+          if (distSq < imminentDistSq && distSq > 1e-18) {
+            const dist = Math.sqrt(distSq);
+            const vn =
+              ((bi.velocity.x - bj.velocity.x) * dx +
+                (bi.velocity.y - bj.velocity.y) * dy) /
+              dist;
+            if (vn > CLUSTER_IMMINENT_SPEED_MPS) {
+              anyImminent = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!anyImminent) {
+        separatedSteps++;
+        if (separatedSteps >= 2) {
+          break;
+        }
+      } else {
+        separatedSteps = 0;
+      }
+    } else {
+      separatedSteps = 0;
+    }
+  }
+
+  const duration = stepsUsed * h;
+
+  // Integrate orientation quaternions over the burst using average angular velocity
+  for (let i = 0; i < count; i++) {
+    const b = balls[clusterIndices[i]];
+    if (b.pocketed) continue;
+    b.position.z = radius;
+    b.velocity.z = 0;
+    b.orientation = integrateQuat(
+      b.orientation,
+      {
+        x: 0.5 * (omegaBeforeX[i] + b.angularVelocity.x),
+        y: 0.5 * (omegaBeforeY[i] + b.angularVelocity.y),
+        z: 0.5 * (omegaBeforeZ[i] + b.angularVelocity.z),
+      },
+      duration
+    );
+  }
+
+  // Resolve any lingering overlap at exit (impulse if still closing, plus positional separation)
+  for (let pass = 0; pass < 3; pass++) {
+    let anyResidual = false;
+    for (let i = 0; i < count; i++) {
+      const bi = balls[clusterIndices[i]];
+      if (bi.pocketed) continue;
+      for (let j = i + 1; j < count; j++) {
+        const bj = balls[clusterIndices[j]];
+        if (bj.pocketed) continue;
+        const dx = bj.position.x - bi.position.x;
+        const dy = bj.position.y - bi.position.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < twoRSq) {
+          anyResidual = true;
+          const hit = resolveBallBallCollision(bi, bj, mass, radius, config);
+          if (!hit) {
+            const dist = Math.sqrt(distSq);
+            const nx = dist > 1e-9 ? dx / dist : 1;
+            const ny = dist > 1e-9 ? dy / dist : 0;
+            const corr = 0.5 * (twoR - dist + DEPENETRATION_SLOP);
+            bi.position.x -= corr * nx;
+            bi.position.y -= corr * ny;
+            bj.position.x += corr * nx;
+            bj.position.y += corr * ny;
+          }
+        }
+      }
+    }
+    if (!anyResidual) break;
+  }
+
+  // Strict numerical energy guard enforcing ΔKE <= 0 across the entire cluster
+  let keAfter = 0;
+  for (let i = 0; i < count; i++) {
+    const b = balls[clusterIndices[i]];
+    if (b.pocketed) continue;
+    keAfter +=
+      0.5 * mass * (b.velocity.x * b.velocity.x + b.velocity.y * b.velocity.y) +
+      0.5 *
+        inertia *
+        (b.angularVelocity.x * b.angularVelocity.x +
+          b.angularVelocity.y * b.angularVelocity.y +
+          b.angularVelocity.z * b.angularVelocity.z);
+  }
+  if (keAfter > keBefore && keAfter > 1e-18) {
+    const scale = Math.sqrt(keBefore / keAfter);
+    for (let i = 0; i < count; i++) {
+      const b = balls[clusterIndices[i]];
+      if (b.pocketed) continue;
+      b.velocity.x *= scale;
+      b.velocity.y *= scale;
+      b.angularVelocity.x *= scale;
+      b.angularVelocity.y *= scale;
+      b.angularVelocity.z *= scale;
+    }
+  }
+
+  return { duration, steps: stepsUsed, events };
 }

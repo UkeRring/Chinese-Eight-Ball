@@ -1496,20 +1496,36 @@ export class TableRenderer2D {
       const pocketS = worldToScreen(vp, fx.pocketX, fx.pocketY);
       const startS = worldToScreen(vp, fx.startX, fx.startY);
 
-      // 1. Smooth shrinking ball sink into the dark leather pocket well (first 30% = ~225 ms)
+      // 1. Smooth shrinking ball sink into the dark leather pocket well (first 32% = ~240 ms)
       if (p < 0.32) {
         const tDrop = p / 0.32;
         const eased = 1 - (1 - tDrop) * (1 - tDrop);
         const bx = startS.x + (pocketS.x - startS.x) * eased;
         const by = startS.y + (pocketS.y - startS.y) * eased;
         const br = baseRPx * (1 - 0.52 * eased);
+        const isStripe = fx.group === 'stripe' || fx.ballId >= 9;
 
         ctx.save();
         ctx.globalAlpha = 1 - tDrop * 0.92;
         ctx.beginPath();
         ctx.arc(bx, by, br, 0, Math.PI * 2);
-        ctx.fillStyle = BALL_COLORS[fx.ballId] ?? '#f5f2e9';
-        ctx.fill();
+        ctx.clip();
+        if (isStripe) {
+          // Preserve striped ball ivory caps + central color band during drop animation (Fixes P2-3)
+          ctx.fillStyle = '#f5f1e6';
+          ctx.fillRect(bx - br, by - br, br * 2, br * 2);
+          ctx.fillStyle = BALL_COLORS[fx.ballId] ?? '#94a3b8';
+          ctx.fillRect(bx - br, by - br * 0.48, br * 2, br * 0.96);
+        } else {
+          ctx.fillStyle = BALL_COLORS[fx.ballId] ?? '#f5f2e9';
+          ctx.fillRect(bx - br, by - br, br * 2, br * 2);
+        }
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = 1 - tDrop * 0.92;
+        ctx.beginPath();
+        ctx.arc(bx, by, br, 0, Math.PI * 2);
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.35)';
         ctx.lineWidth = 0.8;
         ctx.stroke();

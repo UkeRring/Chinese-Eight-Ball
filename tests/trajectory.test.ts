@@ -441,4 +441,33 @@ describe('Real-Physics Spin Trajectory Predictor', () => {
     );
     expect(posErrorMeters).toBeLessThan(0.0015);
   });
+
+  it('preserves exact firstHitBallId parity with live engine and fast runtime on a 100% power 16-ball rack break', () => {
+    let seed = 42;
+    const rng = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const rack = createChinese8BallRack(table, { rng });
+    const strikeInput = {
+      aimAngle: 0,
+      cueSpeed: config.maxCueSpeed,
+      tipOffset: { a: 0, b: 0.1 },
+    };
+
+    const startMs = performance.now();
+    const preview = simulateShotTrajectoryPreview(rack, strikeInput, table, config);
+    const elapsedMs = performance.now() - startMs;
+
+    expect(elapsedMs).toBeLessThan(250);
+    expect(preview.firstHitBallId).toBe(rack[1].id);
+    expect(preview.targetPath).not.toBeNull();
+    expect(preview.targetPath!.points.length).toBeGreaterThan(2);
+
+    const liveEngine = new BilliardPhysicsEngine(table, config);
+    liveEngine.setBalls(rack);
+    liveEngine.strikeCueBall(strikeInput);
+    const liveLog = liveEngine.simulateUntilRest(20);
+    expect(preview.firstHitBallId).toBe(liveLog.firstBallHitId);
+  });
 });

@@ -413,12 +413,13 @@ export class TableInputController {
   private pointerDownClient: { x: number; y: number } = { x: 0, y: 0 };
   private pointerDraggedBeyondClick = false;
   private dragBaseAimAngle = 0;
-  private dragStartPointerAngle = 0;
+  private dragStartPointerAngle: number | null = null;
 
   private draggingBallId: number | null = null;
   private activePointerId: number | null = null;
   private lastAimWorld: { x: number; y: number } | null = null;
   private hoveringCueBallInHand = false;
+  private hoveringPocketCall = false;
   private altKeyHeld = false;
   private suppressContextMenuUntil = 0;
 
@@ -500,6 +501,19 @@ export class TableInputController {
     return null;
   }
 
+  private isPointNearPocketCall(wx: number, wy: number, radiusMult = 1.9): PocketId | null {
+    if (!this.callbacks.isPocketCallActive?.() || !this.callbacks.getGeometry) {
+      return null;
+    }
+    const geom = this.callbacks.getGeometry();
+    for (const pocket of geom.pockets) {
+      if (Math.hypot(wx - pocket.center.x, wy - pocket.center.y) <= pocket.dropRadius * radiusMult) {
+        return pocket.id;
+      }
+    }
+    return null;
+  }
+
   private isPointOnCueBall(wx: number, wy: number): boolean {
     const cueBall = this.getCueBall();
     if (!cueBall) {
@@ -566,10 +580,12 @@ export class TableInputController {
     this.chargePower = 0;
     this.isTablePointerDown = false;
     this.pointerDraggedBeyondClick = false;
+    this.dragStartPointerAngle = null;
     this.draggingBallId = null;
     this.activePointerId = null;
     this.lastAimWorld = null;
     this.hoveringCueBallInHand = false;
+    this.hoveringPocketCall = false;
     this.altKeyHeld = false;
 
     if (wasCharging) {
@@ -623,6 +639,10 @@ export class TableInputController {
       this.canvas.style.cursor = 'grab';
       return;
     }
+    if (this.hoveringPocketCall) {
+      this.canvas.style.cursor = 'pointer';
+      return;
+    }
     if (this.canAimNow()) {
       this.canvas.style.cursor = this.isLockedNow() ? 'pointer' : 'crosshair';
       return;
@@ -669,19 +689,11 @@ export class TableInputController {
     const world = this.eventToWorld(e);
 
     // 1. Direct pocket click during 8-ball pocket calling
-    if (this.callbacks.isPocketCallActive?.() && this.callbacks.getGeometry) {
-      const geom = this.callbacks.getGeometry();
-      for (const pocket of geom.pockets) {
-        const hitDist = Math.hypot(
-          world.x - pocket.center.x,
-          world.y - pocket.center.y
-        );
-        if (hitDist <= pocket.dropRadius * 1.8) {
-          e.preventDefault();
-          this.callbacks.onSelectPocket?.(pocket.id);
-          return;
-        }
-      }
+    const clickedPocket = this.isPointNearPocketCall(world.x, world.y, 1.85);
+    if (clickedPocket !== null) {
+      e.preventDefault();
+      this.callbacks.onSelectPocket?.(clickedPocket);
+      return;
     }
 
     // 2. Sandbox free-drag ball placement
@@ -731,10 +743,16 @@ export class TableInputController {
       this.pointerDraggedBeyondClick = false;
       this.pointerDownClient = { x: e.clientX, y: e.clientY };
       this.dragBaseAimAngle = this.callbacks.getAimAngle();
-      this.dragStartPointerAngle = Math.atan2(
-        world.y - cueBall.position.y,
-        world.x - cueBall.position.x
+      const startDist = Math.hypot(
+        world.x - cueBall.position.x,
+        world.y - cueBall.position.y
       );
+      // Fix P1-5: If pointer starts inside AIM_DEADZONE_METERS of cue center,
+      // defer anchor polar angle until pointer exits the deadzone to prevent 1st-frame angle jump!
+      this.dragStartPointerAngle =
+        startDist > AIM_DEADZONE_METERS
+          ? Math.atan2(world.y - cueBall.position.y, world.x - cueBall.position.x)
+          : null;
       this.activePointerId = e.pointerId;
       this.safeSetPointerCapture(e.pointerId);
       this.updateCursor(e.altKey);
@@ -832,10 +850,15 @@ export class TableInputController {
           const dy = world.y - cueBall.position.y;
           if (Math.hypot(dx, dy) > AIM_DEADZONE_METERS) {
             const curAngle = Math.atan2(dy, dx);
-            const sensitivity = e.shiftKey ? SHIFT_MICRO_AIM_SENSITIVITY : this.isLockedNow() ? 0.35 : 1.0;
-            const delta = wrapAngleRad(curAngle - this.dragStartPointerAngle);
-            const nextAngle = wrapAngleRad(this.dragBaseAimAngle + delta * sensitivity);
-            this.callbacks.onAimAngleChange(nextAngle);
+            if (this.dragStartPointerAngle === null) {
+              this.dragStartPointerAngle = curAngle;
+              this.dragBaseAimAngle = this.callbacks.getAimAngle();
+            } else {
+              const sensitivity = e.shiftKey ? SHIFT_MICRO_AIM_SENSITIVITY : this.isLockedNow() ? 0.35 : 1.0;
+              const delta = wrapAngleRad(curAngle - this.dragStartPointerAngle);
+              const nextAngle = wrapAngleRad(this.dragBaseAimAngle + delta * sensitivity);
+              this.callbacks.onAimAngleChange(nextAngle);
+            }
           }
         }
       }
@@ -843,17 +866,20 @@ export class TableInputController {
       return;
     }
 
-    // Update grab cursor when hovering over cue ball during ball-in-hand
+    // Update grab/pocket cursors cleanly
     this.hoveringCueBallInHand =
       Boolean(this.callbacks.isCueBallInHand?.()) &&
       this.isPointOnCueBall(world.x, world.y);
+    this.hoveringPocketCall =
+      this.isPointNearPocketCall(world.x, world.y, 2.2) !== null;
 
     this.updateCursor(e.altKey);
 
-    // 4. Hover-aim ONLY when unlocked and allowed to aim
+    // 4. Hover-aim ONLY when unlocked, allowed to aim, and NOT hovering a pocket call ring (Fixes P1-5)
     if (
       !this.canAimNow() ||
       this.isLockedNow() ||
+      this.hoveringPocketCall ||
       this.callbacks.isMoveBallsMode() ||
       e.altKey
     ) {
@@ -991,6 +1017,7 @@ export class TableInputController {
   private readonly handlePointerLeave = (e: PointerEvent): void => {
     this.altKeyHeld = e.altKey;
     this.hoveringCueBallInHand = false;
+    this.hoveringPocketCall = false;
     if (!this.isCharging && this.draggingBallId === null && !this.isTablePointerDown) {
       this.lastAimWorld = null;
     }

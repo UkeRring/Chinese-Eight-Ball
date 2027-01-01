@@ -267,13 +267,11 @@ export class PowerGaugeWidget {
       e.preventDefault();
       const rect = this.trackEl.getBoundingClientRect();
       this.dragStartY = e.clientY;
-      // Ensure smooth full 0..100% pull whether grabbing near the top handle or mid-track
-      const remainingBelow = rect.bottom - e.clientY;
-      this.dragRunwayPx = clamp(
-        Math.max(remainingBelow - 12, rect.height * 0.68),
-        110,
-        Math.max(180, rect.height * 0.88)
-      );
+      // Ergonomic pull runway: comfortable ~180–220px full pull on laptop trackpads,
+      // AND always fits within the remaining track below the grab point so grabbing mid-track
+      // reliably reaches 100% power before hitting the bottom edge! (Fixes P1-1)
+      const remainingBelow = Math.max(0, rect.bottom - e.clientY - 12);
+      this.dragRunwayPx = clamp(remainingBelow, 84, 220);
 
       this.isCharging = true;
       this.chargePower = 0;

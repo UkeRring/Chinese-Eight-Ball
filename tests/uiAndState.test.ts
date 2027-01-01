@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { DEFAULT_PHYSICS_CONFIG } from '../src/config/physicsConfig.js';
 import { CHINESE_8_BALL_TABLE } from '../src/config/tableConfig.js';
 import {
   BilliardPhysicsEngine,
   createBall,
   radToDeg,
+  simulateShotTrajectoryPreview,
 } from '../src/physics/index.js';
 import { Chinese8BallRules } from '../src/rules/chinese8Ball.js';
 import {
@@ -326,5 +328,107 @@ describe('UI Input Flow, Aim Lock, Trackpad Damping & State Isolation', () => {
     });
     // Turn must cleanly advance out of 'break' phase (no permanent deadlock!)
     expect(nextState.phase).not.toBe('break');
+  });
+
+  it('guarantees zero lateral deviation in arcade lock mode even on elevated near-rail side-spin shots (P0-2)', () => {
+    // Cue ball near bottom rail (forces ~12 deg cue elevation!) aiming at an object ball with strong right English
+    const halfW = table.width / 2;
+    const balls = [
+      createBall(0, 'cue', -0.45, -halfW + R + 0.012, R),
+      createBall(3, 'solid', 0.35, -halfW + R + 0.32, R),
+    ];
+    const aimAngle = Math.atan2(
+      balls[1].position.y - balls[0].position.y,
+      balls[1].position.x - balls[0].position.x
+    );
+
+    const arcadeConfig = {
+      ...DEFAULT_PHYSICS_CONFIG,
+      enableSquirt: false,
+      ballBallFriction: 0,
+      swerveScale: 0,
+    };
+
+    const neutral = simulateShotTrajectoryPreview(
+      balls,
+      { aimAngle, cueSpeed: 4.5, tipOffset: { a: 0, b: 0.35 } },
+      table,
+      arcadeConfig
+    );
+    const rightEnglish = simulateShotTrajectoryPreview(
+      balls,
+      { aimAngle, cueSpeed: 4.5, tipOffset: { a: 0.65, b: 0.35 } },
+      table,
+      arcadeConfig
+    );
+
+    expect(neutral.elevationDeg).toBeGreaterThan(3);
+    expect(neutral.firstHitBallId).toBe(3);
+    expect(rightEnglish.firstHitBallId).toBe(3);
+
+    const ghostShift = Math.hypot(
+      rightEnglish.firstHitGhostPos!.x - neutral.firstHitGhostPos!.x,
+      rightEnglish.firstHitGhostPos!.y - neutral.firstHitGhostPos!.y
+    );
+    // Zero squirt + zero swerve -> cue ball hits the exact same contact point (< 0.5 mm!)
+    expect(ghostShift).toBeLessThan(0.0005);
+  });
+
+  it('prevents first-frame angle jump when starting a drag inside cue-ball deadzone and freezes aim on pocket hover (P1-5)', () => {
+    const { mockCanvas } = setupMockDom();
+    const engine = new BilliardPhysicsEngine(table);
+    const balls = [
+      createBall(0, 'cue', 0, 0, R),
+      createBall(8, 'eight', 0.4, 0.2, R),
+    ];
+    const viewport = { width: 1000, height: 600, scale: 300, originX: 500, originY: 300 };
+
+    let aimAngle = 0.5;
+    let aimLocked = true;
+
+    const ctrl = new TableInputController(
+      mockCanvas as unknown as HTMLCanvasElement,
+      table,
+      {
+        getViewport: () => viewport,
+        getBalls: () => balls,
+        getAimAngle: () => aimAngle,
+        canShoot: () => true,
+        canAim: () => true,
+        isMoveBallsMode: () => false,
+        isAimLocked: () => aimLocked,
+        onAimLockChange: (locked) => {
+          aimLocked = locked;
+        },
+        getGeometry: () => engine.geometry,
+        isPocketCallActive: () => true,
+        onAimAngleChange: (rad) => {
+          aimAngle = rad;
+        },
+        onChargeChange: () => {},
+        onStrike: () => {},
+        onMoveBall: () => {},
+        onDragBallStateChange: () => {},
+        onCancelCharge: () => {},
+      }
+    );
+
+    // 1. Start drag 2px from cue center (inside 15mm deadzone) and exit toward -150 deg -> first move anchors without jump!
+    mockCanvas.dispatch('pointerdown', { button: 0, pointerId: 10, clientX: 501, clientY: 300, altKey: false });
+    mockCanvas.dispatch('pointermove', { pointerId: 10, clientX: 470, clientY: 315, altKey: false, shiftKey: false });
+    expect(aimAngle).toBeCloseTo(0.5, 5);
+    mockCanvas.dispatch('pointerup', { button: 0, pointerId: 10, clientX: 470, clientY: 315, altKey: false });
+
+    // 2. Unlock aim and hover directly over top-right pocket -> hover-aim freezes so moving onto pocket won't ruin angle!
+    aimLocked = false;
+    const savedAngle = aimAngle;
+    const topRight = engine.geometry.pockets.find((p) => p.id === 'top-right')!;
+    const px = viewport.originX + topRight.center.x * viewport.scale;
+    const py = viewport.originY - topRight.center.y * viewport.scale;
+    mockCanvas.dispatch('pointermove', { clientX: px, clientY: py, altKey: false, shiftKey: false });
+    expect(aimAngle).toBeCloseTo(savedAngle, 5);
+    expect(mockCanvas.style.cursor).toBe('pointer');
+
+    ctrl.destroy();
   });
 });

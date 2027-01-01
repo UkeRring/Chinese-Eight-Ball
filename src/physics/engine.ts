@@ -1,15 +1,21 @@
 import { DEFAULT_PHYSICS_CONFIG, type PhysicsConfig } from '../config/physicsConfig.js';
 import { CHINESE_8_BALL_TABLE, type TableConfig } from '../config/tableConfig.js';
 import {
+  CLUSTER_MIN_CLOSING_SPEED,
+  CLUSTER_MIN_SIZE,
+  CLUSTER_PROXIMITY_MARGIN,
   checkBallPocketDrop,
+  findConnectedContactCluster,
   findEarliestCollision,
   resolveBallBallCollision,
   resolveBallCushionCollision,
+  resolveMultiBallElasticCluster,
   resolveRestingOverlaps,
   type ToiCandidate,
 } from './collision.js';
 import { computeCueStrike, evaluateCueConstraints } from './cuePhysics.js';
 import {
+  clamp,
   cloneQuat,
   cloneVec3,
   dotVec3,
@@ -90,9 +96,10 @@ export function createChinese8BallRack(
 ): BallState[] {
   const rng = options.rng ?? Math.random;
   const R = table.ballRadius;
-  const gap = options.gap ?? 0.0002;
+  const gap = options.gap ?? 0.00003;
   const spacing = 2 * R + gap;
   const rowDx = spacing * (Math.sqrt(3) * 0.5);
+  const microJitter = 0.000015; // ±0.015 mm realistic cloth/template micro-imperfection
 
   const solids = [1, 2, 3, 4, 5, 6, 7];
   const stripes = [9, 10, 11, 12, 13, 14, 15];
@@ -143,7 +150,37 @@ export function createChinese8BallRack(
       const y = table.footSpot.y + (col - row * 0.5) * spacing;
       const id = slotIds[slot++];
       const group: BallGroup = id === 8 ? 'eight' : id < 8 ? 'solid' : 'stripe';
-      balls.push(createBall(id, group, x, y, R));
+      const jx = (clamp(rng(), 0, 1) * 2 - 1) * microJitter;
+      const jy = (clamp(rng(), 0, 1) * 2 - 1) * microJitter;
+      balls.push(createBall(id, group, x + jx, y + jy, R));
+    }
+  }
+
+  // Guarantee strict non-overlap across all racked object balls (dist >= 2*R + 1e-6)
+  const minCenterDist = 2 * R + 1.5e-6;
+  const minCenterDistSq = minCenterDist * minCenterDist;
+  for (let pass = 0; pass < 16; pass++) {
+    let adjusted = false;
+    for (let i = 1; i < balls.length; i++) {
+      for (let j = i + 1; j < balls.length; j++) {
+        const dx = balls[j].position.x - balls[i].position.x;
+        const dy = balls[j].position.y - balls[i].position.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < minCenterDistSq) {
+          const dist = Math.sqrt(distSq);
+          const nx = dist > 1e-12 ? dx / dist : 1;
+          const ny = dist > 1e-12 ? dy / dist : 0;
+          const corr = 0.5 * (minCenterDist - dist);
+          balls[i].position.x -= corr * nx;
+          balls[i].position.y -= corr * ny;
+          balls[j].position.x += corr * nx;
+          balls[j].position.y += corr * ny;
+          adjusted = true;
+        }
+      }
+    }
+    if (!adjusted) {
+      break;
     }
   }
 
@@ -318,8 +355,8 @@ export class BilliardPhysicsEngine {
 
     while (remaining > 1e-12) {
       const subDt = Math.min(remaining, maxSubDt);
-      this.stepSubstep(subDt);
-      remaining -= subDt;
+      const consumed = this.stepSubstep(subDt);
+      remaining -= consumed;
     }
   }
 
@@ -518,7 +555,262 @@ export class BilliardPhysicsEngine {
     }
   }
 
-  private stepSubstep(subDt: number): void {
+  /**
+   * Attempts to resolve a high-speed ball-ball impact into a dense connected cluster (>= 3 balls)
+   * using the simultaneous Hunt-Crossley Hertzian elastic-wave solver.
+   * Returns the simulated elastic-wave burst duration if handled, or null to fall back to pairwise TOI.
+   */
+  private tryResolveElasticCluster(
+    candidate: Extract<ToiCandidate, { kind: 'ball-ball' }>
+  ): number | null {
+    const R = this.table.ballRadius;
+    const ballA = this.balls[candidate.indexA];
+    const ballB = this.balls[candidate.indexB];
+    if (ballA.pocketed || ballB.pocketed) {
+      return null;
+    }
+
+    const dx = ballB.position.x - ballA.position.x;
+    const dy = ballB.position.y - ballA.position.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= 1e-9) {
+      return null;
+    }
+
+    const closingSpeed =
+      ((ballA.velocity.x - ballB.velocity.x) * dx +
+        (ballA.velocity.y - ballB.velocity.y) * dy) /
+      dist;
+    if (closingSpeed < CLUSTER_MIN_CLOSING_SPEED) {
+      return null;
+    }
+
+    const clusterIndices = findConnectedContactCluster(
+      this.balls,
+      candidate.indexA,
+      candidate.indexB,
+      R,
+      CLUSTER_PROXIMITY_MARGIN
+    );
+    if (clusterIndices.length < CLUSTER_MIN_SIZE) {
+      return null;
+    }
+
+    const burstStartTime = this.elapsedTime;
+    const result = resolveMultiBallElasticCluster(
+      this.balls,
+      clusterIndices,
+      candidate.indexA,
+      candidate.indexB,
+      this.geometry,
+      this.table.ballMass,
+      R,
+      this.config,
+      this.table.cushionNoseHeight
+    );
+
+    for (let i = 0; i < clusterIndices.length; i++) {
+      const b = this.balls[clusterIndices[i]];
+      if (!b.pocketed) {
+        b.motionMode = classifyMotionMode(b, R, this.config);
+      }
+    }
+
+    // Emit recorded burst events in chronological order (triggering pair guaranteed first at t = 0)
+    for (let i = 0; i < result.events.length; i++) {
+      const ev = result.events[i];
+      const eventTime = burstStartTime + ev.timeOffset;
+      if (ev.type === 'ball-ball') {
+        this.recordBallBallEvent(
+          ev.ballA,
+          ev.ballB,
+          ev.impactSpeed,
+          ev.contactPoint,
+          eventTime
+        );
+      } else if (ev.type === 'ball-cushion') {
+        this.recordCushionEvent(
+          ev.ballId,
+          ev.cushionId,
+          ev.impactSpeed,
+          ev.contactPoint,
+          eventTime
+        );
+      } else if (ev.type === 'ball-jaw') {
+        this.recordJawEvent(
+          ev.ballId,
+          ev.pocketId,
+          ev.impactSpeed,
+          ev.contactPoint,
+          eventTime
+        );
+      } else {
+        this.recordPocketedBallEvent(
+          ev.ballId,
+          ev.pocketId,
+          ev.entrySpeed,
+          eventTime
+        );
+      }
+    }
+
+    // Keep non-cluster balls synchronized with the exact same elapsed clusterDuration
+    if (result.duration > 0) {
+      const clusterMask = new Uint8Array(this.balls.length);
+      for (let i = 0; i < clusterIndices.length; i++) {
+        clusterMask[clusterIndices[i]] = 1;
+      }
+      this.advanceNonClusterBalls(clusterMask, result.duration, burstStartTime);
+      this.elapsedTime = burstStartTime + result.duration;
+    }
+
+    return result.duration;
+  }
+
+  /**
+   * Advances any moving balls outside an active Hertzian cluster over `duration`,
+   * guarding against cushion, jaw, pocket, or non-cluster ball contacts during the burst.
+   */
+  private advanceNonClusterBalls(
+    clusterMask: Uint8Array,
+    duration: number,
+    burstStartTime: number
+  ): void {
+    const nBalls = this.balls.length;
+    let hasMovingNonCluster = false;
+    for (let i = 0; i < nBalls; i++) {
+      if (clusterMask[i]) continue;
+      const b = this.balls[i];
+      if (!b.pocketed && b.motionMode !== 'stationary') {
+        hasMovingNonCluster = true;
+        break;
+      }
+    }
+    if (!hasMovingNonCluster) {
+      return;
+    }
+
+    const R = this.table.ballRadius;
+    const m = this.table.ballMass;
+    const cushions = this.geometry.cushions;
+    const jaws = this.geometry.jaws;
+    const slices = Math.max(1, Math.min(8, Math.ceil(duration / 0.00015)));
+    const sliceDt = duration / slices;
+
+    for (let s = 0; s < slices; s++) {
+      const sliceEndTime = burstStartTime + (s + 1) * sliceDt;
+      for (let i = 0; i < nBalls; i++) {
+        if (clusterMask[i]) continue;
+        const ball = this.balls[i];
+        if (ball.pocketed || ball.motionMode === 'stationary') continue;
+
+        const prevPos = cloneVec3(ball.position);
+        const speedBefore = lengthXY(ball.velocity);
+        advanceBallMotion(ball, sliceDt, R, this.config);
+
+        const pocket = checkBallPocketDrop(prevPos, ball.position, this.geometry);
+        if (pocket) {
+          this.pocketBall(ball, pocket.id, speedBefore, sliceEndTime);
+          continue;
+        }
+
+        for (let cIdx = 0; cIdx < cushions.length; cIdx++) {
+          const cushion = cushions[cIdx];
+          const segX = cushion.end.x - cushion.start.x;
+          const segY = cushion.end.y - cushion.start.y;
+          const segLenSq = segX * segX + segY * segY;
+          if (segLenSq <= 1e-18) continue;
+          const proj =
+            (ball.position.x - cushion.start.x) * segX +
+            (ball.position.y - cushion.start.y) * segY;
+          if (proj < 0 || proj > segLenSq) continue;
+
+          const dist = dotVec3(subVec3(ball.position, cushion.start), cushion.normal);
+          if (dist <= R + 1e-7 && dist >= -R * 0.5) {
+            const hit = resolveBallCushionCollision(
+              ball,
+              cushion.normal,
+              Math.max(0, R - dist),
+              m,
+              R,
+              this.config,
+              this.table.cushionNoseHeight
+            );
+            if (hit) {
+              ball.motionMode = classifyMotionMode(ball, R, this.config);
+              this.recordCushionEvent(
+                ball.id,
+                cushion.id,
+                hit.impactSpeed,
+                hit.contactPoint,
+                sliceEndTime
+              );
+            }
+          }
+        }
+
+        for (let jIdx = 0; jIdx < jaws.length; jIdx++) {
+          const jaw = jaws[jIdx];
+          const dp = subVec3(ball.position, jaw.center);
+          const dist = lengthXY(dp);
+          const rSum = R + jaw.radius;
+          if (dist <= rSum + 1e-7 && dist > 1e-9) {
+            const normal = vec3(dp.x / dist, dp.y / dist, 0);
+            const hit = resolveBallCushionCollision(
+              ball,
+              normal,
+              Math.max(0, rSum - dist),
+              m,
+              R,
+              this.config,
+              this.table.cushionNoseHeight
+            );
+            if (hit) {
+              ball.motionMode = classifyMotionMode(ball, R, this.config);
+              this.recordJawEvent(
+                ball.id,
+                jaw.pocketId,
+                hit.impactSpeed,
+                hit.contactPoint,
+                sliceEndTime
+              );
+            }
+          }
+        }
+      }
+
+      // Check closing ball-ball contacts involving at least one non-cluster ball
+      const twoRSq = (2 * R + 1e-7) * (2 * R + 1e-7);
+      for (let i = 0; i < nBalls; i++) {
+        const ballA = this.balls[i];
+        if (ballA.pocketed) continue;
+        for (let j = i + 1; j < nBalls; j++) {
+          if (clusterMask[i] && clusterMask[j]) continue;
+          const ballB = this.balls[j];
+          if (ballB.pocketed) continue;
+          const dx = ballB.position.x - ballA.position.x;
+          const dy = ballB.position.y - ballA.position.y;
+          if (dx * dx + dy * dy <= twoRSq) {
+            const hit = resolveBallBallCollision(ballA, ballB, m, R, this.config);
+            if (hit) {
+              ballA.motionMode = classifyMotionMode(ballA, R, this.config);
+              ballB.motionMode = classifyMotionMode(ballB, R, this.config);
+              this.recordBallBallEvent(
+                ballA.id,
+                ballB.id,
+                hit.impactSpeed,
+                hit.contactPoint,
+                sliceEndTime
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private stepSubstep(subDt: number): number {
+    const startElapsed = this.elapsedTime;
     const R = this.table.ballRadius;
     let remDt = subDt;
     let iterations = 0;
@@ -532,6 +824,7 @@ export class BilliardPhysicsEngine {
       if (advanceDt > 0) {
         this.advanceAllBalls(advanceDt);
         this.elapsedTime += advanceDt;
+        remDt -= advanceDt;
       }
 
       if (!candidate) {
@@ -539,9 +832,20 @@ export class BilliardPhysicsEngine {
         break;
       }
 
+      if (candidate.kind === 'ball-ball') {
+        const clusterDuration = this.tryResolveElasticCluster(candidate);
+        if (clusterDuration !== null) {
+          remDt -= clusterDuration;
+          if (remDt <= 1e-12) {
+            remDt = 0;
+            break;
+          }
+          continue;
+        }
+      }
+
       this.resolveToiCandidate(candidate);
 
-      remDt -= advanceDt;
       if (advanceDt <= 1e-12 && iterations >= this.config.maxToiIterationsPerSubstep) {
         break;
       }
@@ -598,6 +902,8 @@ export class BilliardPhysicsEngine {
 
     resolveRestingOverlaps(this.balls, this.geometry, R, 2);
     this.checkStaticPocketDrops();
+
+    return Math.max(subDt, this.elapsedTime - startElapsed);
   }
 
   private advanceAllBalls(dt: number): void {
@@ -629,19 +935,32 @@ export class BilliardPhysicsEngine {
     }
   }
 
-  private pocketBall(ball: BallState, pocketId: PocketId, entrySpeed: number): void {
+  private pocketBall(
+    ball: BallState,
+    pocketId: PocketId,
+    entrySpeed: number,
+    eventTime = this.elapsedTime
+  ): void {
     ball.pocketed = true;
     ball.pocketId = pocketId;
     ball.velocity = vec3(0, 0, 0);
     ball.angularVelocity = vec3(0, 0, 0);
     ball.motionMode = 'stationary';
+    this.recordPocketedBallEvent(ball.id, pocketId, entrySpeed, eventTime);
+  }
 
+  private recordPocketedBallEvent(
+    ballId: number,
+    pocketId: PocketId,
+    entrySpeed: number,
+    eventTime = this.elapsedTime
+  ): void {
     if (this.hasActiveShot) {
-      this.pocketedBalls.push({ ballId: ball.id, pocketId, time: this.elapsedTime });
+      this.pocketedBalls.push({ ballId, pocketId, time: eventTime });
       this.emitShotEvent({
         type: 'ball-pocket',
-        time: this.elapsedTime,
-        ballId: ball.id,
+        time: eventTime,
+        ballId,
         pocketId,
         entrySpeed,
       });
@@ -652,7 +971,8 @@ export class BilliardPhysicsEngine {
     ballA: number,
     ballB: number,
     impactSpeed: number,
-    contactPoint: { x: number; y: number; z: number }
+    contactPoint: { x: number; y: number; z: number },
+    eventTime = this.elapsedTime
   ): void {
     if (!this.hasActiveShot) {
       return;
@@ -666,7 +986,7 @@ export class BilliardPhysicsEngine {
     }
     this.emitShotEvent({
       type: 'ball-ball',
-      time: this.elapsedTime,
+      time: eventTime,
       ballA,
       ballB,
       impactSpeed,
@@ -678,7 +998,8 @@ export class BilliardPhysicsEngine {
     ballId: number,
     cushionId: import('./types.js').CushionId,
     impactSpeed: number,
-    contactPoint: { x: number; y: number; z: number }
+    contactPoint: { x: number; y: number; z: number },
+    eventTime = this.elapsedTime
   ): void {
     if (!this.hasActiveShot) {
       return;
@@ -689,7 +1010,7 @@ export class BilliardPhysicsEngine {
     }
     this.emitShotEvent({
       type: 'ball-cushion',
-      time: this.elapsedTime,
+      time: eventTime,
       ballId,
       cushionId,
       impactSpeed,
@@ -701,7 +1022,8 @@ export class BilliardPhysicsEngine {
     ballId: number,
     pocketId: PocketId,
     impactSpeed: number,
-    contactPoint: { x: number; y: number; z: number }
+    contactPoint: { x: number; y: number; z: number },
+    eventTime = this.elapsedTime
   ): void {
     if (!this.hasActiveShot) {
       return;
@@ -712,7 +1034,7 @@ export class BilliardPhysicsEngine {
     }
     this.emitShotEvent({
       type: 'ball-jaw',
-      time: this.elapsedTime,
+      time: eventTime,
       ballId,
       pocketId,
       impactSpeed,
